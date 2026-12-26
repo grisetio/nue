@@ -1,0 +1,11 @@
+[package]
+name = "nue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Elastic personal compute pool uniting macOS and Linux GPU hosts for coding agents and local inference"
+
+[[bin]]
+name = "nue"
+path = "src/main.rs"
