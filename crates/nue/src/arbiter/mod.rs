@@ -1,6 +1,7 @@
 mod admission;
 mod controller;
 mod engine;
+mod guest;
 mod journal;
 mod server;
 #[cfg(test)]
@@ -96,7 +97,11 @@ pub fn ask(config: &HostConfig, command: &Command) -> Result<(u16, Json), String
         return Ok(command.run(&arbiter));
     }
     let _claim = claim(config)?.ok_or("another arbiter just started; try again")?;
-    match arbiter.reconcile() {
+    let prepared = match command {
+        Command::Switch { target, .. } => arbiter.prepare_switch(target),
+        _ => arbiter.reconcile().map(drop),
+    };
+    match prepared {
         Err(problem) if *command != Command::Recover => Err(problem.to_string()),
         _ => Ok(command.run(&arbiter)),
     }

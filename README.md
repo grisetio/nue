@@ -112,7 +112,9 @@ nue arbiter switch --config config/host-linux.toml --mode parked --hard-stop
 nue arbiter recover --config config/host-linux.toml
 ```
 
-A switch to inference closes admission, waits until no turn is active, stops the VM, verifies that it is gone, and only then starts the engine. If turns are still active after `drain_timeout_secs`, or cannot be verified, the VM stays and admission reopens. `--hard-stop` skips the wait. `--mode wild` during a drain cancels it.
+A switch to inference closes admission, waits until no turn is active, stops the VM, verifies that it is gone, and only then starts the engine. If turns are still active or unverified after `drain_timeout_secs`, the VM stays and admission reopens. The same happens at once when an admission or turn URL gives an answer that asking again cannot change, such as 401 or 403, or when its token becomes unusable. `--hard-stop` skips the wait and needs no guest token. `--mode wild` during a drain cancels it.
+
+After a switch to wild has started or resumed the VM, the arbiter waits up to `guest_ready_timeout_secs` for the guest to open admission. It asks again every `guest_ready_poll_interval_ms` while an admission URL cannot be reached, times out, or answers 502, 503, or 504. No request outlasts that time. Every other answer, a failing `open_cmd`, or the end of that time leaves the arbiter `faulted` with the VM running. Reconciliation, recovery, and the reopening after a drain ask once.
 
 Every step is journaled. After a crash, or when the owner of the host is unclear, the arbiter is `faulted` and changes nothing. Stop the daemon, use `nue vm stop` or the engine's own tools until at most one side runs, then run `nue arbiter recover`. A VM that was already there, such as a paused one, is never stopped because a switch to it failed.
 
@@ -149,7 +151,8 @@ The arbiter knows no engine by name. It runs the commands from the configuration
 - To release the engine, the arbiter runs `park_cmd` and `stop_cmd` for the reported profile and for every other profile that may be loaded. A failure for a profile that is not loaded is harmless.
 - `profile` is optional. Without it, an engine that the arbiter did not start itself has no known profile, so a switch to inference restarts it.
 - A turn snapshot must be newer than the closed fence and at most `max_stale_secs` old. `generation` is optional. If present, it must not be older than the closed fence.
-- Admission commands get the generation in `NUE_ADMISSION_GENERATION`. Admission URLs get it as a `POST` with `{"generation": 0}`. Both must return the same generation once the change is in effect.
+- Admission commands get the generation in `NUE_ADMISSION_GENERATION`. Admission URLs get it as a `POST` with `{"generation": 0}`. Both must return the same generation once the change is in effect. The arbiter may repeat a request with the same generation.
+- `turns.auth_token_file` and `admission.auth_token_file` are optional and may name the same file. With one, every request to those URLs carries `Authorization: Bearer <token>`, and errors no longer quote the reply. The file needs mode `0600` and one line of printable ASCII without spaces. It is read again for each request, so a new token needs no restart. A switch that needs an unusable token is refused before anything changes. It must not be the file in `arbiter.auth_token_file`, because the guest knows this token.
 
 ## Development
 

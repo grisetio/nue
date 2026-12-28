@@ -15,6 +15,8 @@ use std::time::Duration;
 pub const SCHEMA_VERSION: u64 = 1;
 
 const DEFAULT_MAX_STALE_SECS: u64 = 10;
+const DEFAULT_GUEST_READY_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_GUEST_READY_POLL_INTERVAL_MS: u64 = 500;
 const FORCED_STOP_ALLOWANCE_SECS: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -306,6 +308,7 @@ pub enum TurnsMode {
 pub struct Turns {
     pub mode: TurnsMode,
     pub url: Option<LoopbackUrl>,
+    pub auth_token_file: Option<HostPath>,
     pub command: Option<Argv>,
     #[serde(default = "default_max_stale_secs")]
     pub max_stale_secs: u64,
@@ -329,6 +332,7 @@ pub struct Admission {
     pub mode: AdmissionMode,
     pub close_url: Option<LoopbackUrl>,
     pub open_url: Option<LoopbackUrl>,
+    pub auth_token_file: Option<HostPath>,
     pub close_cmd: Option<Argv>,
     pub open_cmd: Option<Argv>,
 }
@@ -357,6 +361,18 @@ pub struct Timeouts {
     pub inference_stop_timeout_secs: u64,
     pub inference_start_timeout_secs: u64,
     pub health_timeout_secs: u64,
+    #[serde(default = "default_guest_ready_timeout_secs")]
+    pub guest_ready_timeout_secs: u64,
+    #[serde(default = "default_guest_ready_poll_interval_ms")]
+    pub guest_ready_poll_interval_ms: u64,
+}
+
+fn default_guest_ready_timeout_secs() -> u64 {
+    DEFAULT_GUEST_READY_TIMEOUT_SECS
+}
+
+fn default_guest_ready_poll_interval_ms() -> u64 {
+    DEFAULT_GUEST_READY_POLL_INTERVAL_MS
 }
 
 impl Timeouts {
@@ -374,6 +390,7 @@ impl Timeouts {
                 + self.drain_timeout_secs
                 + 2 * self.vm_shutdown_timeout_secs
                 + self.vm_start_timeout_secs
+                + self.guest_ready_timeout_secs
                 + 3 * self.inference_stop_timeout_secs
                 + 3 * self.inference_start_timeout_secs
                 + 30 * self.health_timeout_secs,

@@ -4,14 +4,15 @@ use crate::files::sha256_hex;
 use crate::host::config::{HostConfig, Timeouts};
 use crate::host::http::{Call, Connection, Endpoint, Request, Response, Stream, WireError};
 use crate::host::state::{PRIVATE_FILE_MODE, ensure_private_parent, remove_dead_socket};
+use crate::host::token::read_token;
 use crate::host::values::Slug;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Read};
+use std::fs::{self, Permissions};
+use std::io;
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,7 +24,6 @@ const STOP_POLL_MS: libc::c_int = 250;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 const MAX_CONNECTIONS: usize = 32;
 const MIN_TOKEN_CHARACTERS: usize = 32;
-const MAX_TOKEN_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -117,10 +117,12 @@ impl Command {
             endpoint: &Endpoint::Unix(socket.to_owned()),
             method,
             target,
+            token: None,
             body: self.body().as_ref(),
             timeout,
         }
         .send()
+        .map_err(String::from)
     }
 
     fn parse(request: &Request) -> Result<Self, Refusal> {
@@ -195,29 +197,13 @@ struct Token {
 
 impl Token {
     fn load(path: &Path) -> Result<Self, String> {
-        let name = path.display();
-        let describe = |error: io::Error| format!("cannot read the token {name}: {error}");
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(describe)?;
-        let facts = file.metadata().map_err(describe)?;
-        let user = unsafe { libc::geteuid() };
-        if !facts.is_file() || facts.uid() != user || facts.mode() & 0o177 != 0 {
-            return Err(format!(
-                "the token {name} must be a regular file of user {user} with mode 0600"
-            ));
-        }
-        let mut text = String::new();
-        file.take(MAX_TOKEN_BYTES)
-            .read_to_string(&mut text)
-            .map_err(describe)?;
+        let text = read_token(path)?;
         let token = text.trim();
         if token.len() < MIN_TOKEN_CHARACTERS || !token.bytes().all(|byte| byte.is_ascii_graphic())
         {
             return Err(format!(
-                "the token {name} needs at least {MIN_TOKEN_CHARACTERS} printable characters"
+                "the token {} needs at least {MIN_TOKEN_CHARACTERS} printable characters",
+                path.display()
             ));
         }
         Ok(Self {
@@ -561,6 +547,7 @@ mod tests {
             endpoint,
             method,
             target,
+            token: None,
             body,
             timeout: PATIENCE,
         }

@@ -75,3 +75,5 @@ vm_shutdown_timeout_secs = 60
 inference_stop_timeout_secs = 30
 inference_start_timeout_secs = 120
 health_timeout_secs = 5
+guest_ready_timeout_secs = 120
+guest_ready_poll_interval_ms = 500

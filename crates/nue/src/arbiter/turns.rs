@@ -1,7 +1,8 @@
+use super::guest::GuestApi;
 use crate::host::clock::Clock;
 use crate::host::command::Job;
 use crate::host::config::{HostConfig, TurnsMode};
-use crate::host::http::{Call, Endpoint};
+use crate::host::http::CallError;
 use crate::host::values::{Argv, LoopbackUrl};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -37,9 +38,12 @@ impl TurnSnapshot {
 }
 
 pub trait ActiveTurnProbe: Send + Sync {
-    fn snapshot(&self) -> Result<TurnSnapshot, String>;
+    fn snapshot(&self) -> Result<TurnSnapshot, CallError>;
     fn unavailable(&self) -> Option<&'static str> {
         None
+    }
+    fn check_credentials(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -49,31 +53,27 @@ struct Freshness {
 }
 
 impl Freshness {
-    fn check(&self, snapshot: TurnSnapshot) -> Result<TurnSnapshot, String> {
-        snapshot.require_fresh(self.clock.unix_ms(), self.max_stale)
+    fn check(&self, snapshot: TurnSnapshot) -> Result<TurnSnapshot, CallError> {
+        snapshot
+            .require_fresh(self.clock.unix_ms(), self.max_stale)
+            .map_err(CallError::Transient)
     }
 }
 
 struct HttpTurnProbe {
     url: LoopbackUrl,
-    timeout: Duration,
+    guest: GuestApi,
     freshness: Freshness,
 }
 
 impl ActiveTurnProbe for HttpTurnProbe {
-    fn snapshot(&self) -> Result<TurnSnapshot, String> {
-        let document = Call {
-            endpoint: &Endpoint::Tcp(self.url.address()),
-            method: "GET",
-            target: self.url.target(),
-            body: None,
-            timeout: self.timeout,
-        }
-        .require_success()?
-        .json()?;
-        let snapshot = serde_json::from_value(document)
-            .map_err(|error| format!("the turn probe answered unexpected JSON: {error}"))?;
+    fn snapshot(&self) -> Result<TurnSnapshot, CallError> {
+        let snapshot = self.guest.fetch("GET", &self.url, None, Duration::MAX)?;
         self.freshness.check(snapshot)
+    }
+
+    fn check_credentials(&self) -> Result<(), String> {
+        self.guest.check_credentials()
     }
 }
 
@@ -84,13 +84,14 @@ struct CommandTurnProbe {
 }
 
 impl ActiveTurnProbe for CommandTurnProbe {
-    fn snapshot(&self) -> Result<TurnSnapshot, String> {
+    fn snapshot(&self) -> Result<TurnSnapshot, CallError> {
         let snapshot = Job {
             argv: &self.argv,
             environment: &[],
             timeout: self.timeout,
         }
-        .json()?;
+        .json()
+        .map_err(CallError::Transient)?;
         self.freshness.check(snapshot)
     }
 }
@@ -98,8 +99,8 @@ impl ActiveTurnProbe for CommandTurnProbe {
 struct DisabledTurnProbe;
 
 impl ActiveTurnProbe for DisabledTurnProbe {
-    fn snapshot(&self) -> Result<TurnSnapshot, String> {
-        Err(PROBE_IS_DISABLED.to_owned())
+    fn snapshot(&self) -> Result<TurnSnapshot, CallError> {
+        Err(CallError::Permanent(PROBE_IS_DISABLED.to_owned()))
     }
 
     fn unavailable(&self) -> Option<&'static str> {
@@ -109,7 +110,6 @@ impl ActiveTurnProbe for DisabledTurnProbe {
 
 pub fn probe(config: &HostConfig, clock: Arc<dyn Clock>) -> Arc<dyn ActiveTurnProbe> {
     let turns = &config.turns;
-    let timeout = config.timeouts.health();
     let freshness = Freshness {
         clock,
         max_stale: Duration::from_secs(turns.max_stale_secs),
@@ -117,12 +117,12 @@ pub fn probe(config: &HostConfig, clock: Arc<dyn Clock>) -> Arc<dyn ActiveTurnPr
     match (turns.mode, &turns.url, &turns.command) {
         (TurnsMode::Http, Some(url), _) => Arc::new(HttpTurnProbe {
             url: url.clone(),
-            timeout,
+            guest: GuestApi::new(config, turns.auth_token_file.as_ref()),
             freshness,
         }),
         (TurnsMode::Command, _, Some(argv)) => Arc::new(CommandTurnProbe {
             argv: argv.clone(),
-            timeout,
+            timeout: config.timeouts.health(),
             freshness,
         }),
         _ => Arc::new(DisabledTurnProbe),
@@ -132,11 +132,12 @@ pub fn probe(config: &HostConfig, clock: Arc<dyn Clock>) -> Arc<dyn ActiveTurnPr
 #[cfg(test)]
 mod tests {
     use super::{ActiveTurnProbe, TurnSnapshot, probe};
-    use crate::arbiter::admission::fixtures::serve_once;
     use crate::host::clock::Clock;
     use crate::host::clock::fixtures::FakeClock;
     use crate::host::config::{HostConfig, TurnsMode};
     use crate::host::fixtures::linux;
+    use crate::host::http::CallError;
+    use crate::host::http::fixtures::serve_replies;
     use crate::host::values::Argv;
     use serde_json::{Value as Json, json};
     use std::sync::Arc;
@@ -187,9 +188,10 @@ mod tests {
             ("{\"active_turns\": -1}".to_owned(), "unexpected JSON"),
             (String::new(), "unexpected JSON"),
         ] {
-            let problem = answering(&mut linux(), &reply)
-                .snapshot()
-                .expect_err(reason);
+            let refused = answering(&mut linux(), &reply).snapshot();
+            let CallError::Transient(problem) = refused.expect_err(reason) else {
+                panic!("{reply} is never asked again");
+            };
             assert!(problem.contains(reason), "{problem}");
         }
     }
@@ -201,7 +203,9 @@ mod tests {
         let probe = probe(&config, Arc::new(FakeClock::default()));
         assert_eq!(
             probe.snapshot(),
-            Err("active-turn probe is disabled".to_owned())
+            Err(CallError::Permanent(
+                "active-turn probe is disabled".to_owned()
+            ))
         );
         assert_eq!(probe.unavailable(), Some("active-turn probe is disabled"));
     }
@@ -210,7 +214,7 @@ mod tests {
     fn the_http_probe_reads_its_loopback_url() {
         let mut config = linux();
         config.timeouts.health_timeout_secs = 5;
-        let (address, server) = serve_once(200, document(now()));
+        let (address, server) = serve_replies(vec![(200, document(now()))]);
         config.turns.url = Some(
             format!("http://{address}/v1/turns")
                 .try_into()
@@ -219,20 +223,26 @@ mod tests {
         let turns = probe(&config, Arc::new(FakeClock::default()));
         assert_eq!(turns.unavailable(), None);
         assert_eq!(turns.snapshot().expect("snapshot").active_turns, 2);
-        let request = server.join().expect("server");
+        let request = server.join().expect("server").remove(0);
         assert_eq!(
-            (request.0.as_str(), request.1.as_str()),
+            (request.method.as_str(), request.target.as_str()),
             ("GET", "/v1/turns")
         );
+        assert_eq!(request.bearer_token(), None);
 
-        assert!(turns.snapshot().is_err(), "nothing listens anymore");
-        let (address, server) = serve_once(503, json!({"error": "starting"}));
-        config.turns.url = Some(format!("http://{address}/").try_into().expect("URL"));
-        let problem = probe(&config, Arc::new(FakeClock::default()))
-            .snapshot()
-            .expect_err("status 503");
-        assert!(problem.contains("503"), "{problem}");
-        server.join().expect("server");
+        let gone = turns.snapshot().expect_err("nothing listens anymore");
+        assert!(matches!(gone, CallError::Transient(_)), "{gone:?}");
+        for (status, is_transient) in [(503, true), (401, false), (403, false)] {
+            let (address, server) = serve_replies(vec![(status, json!({"error": "no"}))]);
+            config.turns.url = Some(format!("http://{address}/").try_into().expect("URL"));
+            let error = probe(&config, Arc::new(FakeClock::default()))
+                .snapshot()
+                .expect_err("a refusal");
+            assert_eq!(matches!(error, CallError::Transient(_)), is_transient);
+            let problem = String::from(error);
+            assert!(problem.contains(&status.to_string()), "{problem}");
+            server.join().expect("server");
+        }
         assert_eq!(config.timeouts.health(), Duration::from_secs(5));
     }
 }

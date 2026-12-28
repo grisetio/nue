@@ -55,10 +55,12 @@ impl CloudHypervisorApi {
             endpoint: &self.endpoint,
             method,
             target: &format!("{API_ROOT}/{command}"),
+            token: None,
             body: None,
             timeout: self.timeout,
         }
         .require_success()
+        .map_err(String::from)
     }
 
     fn get<T: DeserializeOwned>(&self, command: &str) -> Result<T, String> {
