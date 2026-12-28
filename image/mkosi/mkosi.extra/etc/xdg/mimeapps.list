@@ -1,0 +1,6 @@
+[Default Applications]
+text/html=nue-chrome.desktop
+application/xhtml+xml=nue-chrome.desktop
+application/pdf=nue-chrome.desktop
+x-scheme-handler/http=nue-chrome.desktop
+x-scheme-handler/https=nue-chrome.desktop

@@ -1,0 +1,11 @@
+[Unit]
+Description=Create and activate the nue swapfile
+After=nue-firstboot.service systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/nue-swap-setup
+
+[Install]
+WantedBy=multi-user.target

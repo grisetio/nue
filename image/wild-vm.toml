@@ -1,0 +1,63 @@
+schema_version = 1
+
+[image]
+name = "nue-wild"
+distribution = "ubuntu"
+release = "resolute"
+architectures = ["arm64", "amd64"]
+min_kernel_version = "7.0.0-31.31"
+default_user = "agent"
+mkosi_min_version = 27
+output_format = "disk"
+
+[storage]
+filesystem = "xfs"
+reflink = true
+single_volume = true
+swap_min_gib = 32
+swap_max_disk_divisor = 8
+swapfile_path = "/var/swap/nue.swap"
+
+[workspace]
+root = "/work"
+slice_prefix = "nue-work-"
+port_range_start = 20000
+port_range_size = 100
+direnv_config_dir = "/etc/direnv"
+direnv_preapproved = true
+direnv_flake_fallback = true
+
+[limits]
+nofile_soft = 65536
+nofile_hard = 1048576
+
+[sysctls]
+"kernel.panic" = 10
+"kernel.panic_on_oops" = 1
+"kernel.apparmor_restrict_unprivileged_userns" = 0
+"kernel.apparmor_restrict_unprivileged_unconfined" = 0
+"fs.inotify.max_user_watches" = 524288
+"fs.inotify.max_user_instances" = 1024
+"vm.max_map_count" = 1048576
+
+[desktop]
+browser = "google-chrome-stable"
+spaces_dir = "/tmp/nue-spaces"
+spaces_socket = "/tmp/nue-spaces/ctl.sock"
+space_slice_prefix = "nue-space-"
+desktop_mcp_python = "/usr/bin/python3"
+desktop_mcp_script = "/usr/local/lib/nue/desktop_mcp.py"
+agent_shell_hook = "/usr/local/lib/nue/agent-shell.sh"
+manifest_path = "/etc/nue/AGENTS.md"
+screenshot_compression_level = 1
+space_keep_seconds = 1800
+space_keep_max = 3
+space_memory_max = "6G"
+space_memory_swap_max = "1G"
+viewer_resize_lock = true
+
+[privileges]
+passwordless_sudo = true
+docker = true
+apt = true
+internal_sandboxing = false

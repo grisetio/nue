@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+grow_partition() {
+  local partition number disk status=0
+  partition=$(basename "$(readlink -f "$(findmnt -nro SOURCE /)")")
+  if [[ ! -e /sys/class/block/$partition/partition ]]; then
+    return 0
+  fi
+  number=$(</sys/class/block/"$partition"/partition)
+  disk=$(basename "$(readlink -f "/sys/class/block/$partition/..")")
+  growpart "/dev/$disk" "$number" || status=$?
+  if ((status > 1)); then
+    echo "nue-firstboot: growpart failed for /dev/$disk partition $number" >&2
+    return "$status"
+  fi
+}
+
+ssh-keygen -A
+grow_partition
+xfs_growfs /

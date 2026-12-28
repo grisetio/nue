@@ -1,0 +1,4 @@
+[mcp_servers.desktop]
+command = "/usr/bin/python3"
+args = ["/usr/local/lib/nue/desktop_mcp.py"]
+default_tools_approval_mode = "approve"

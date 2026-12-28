@@ -1,0 +1,4 @@
+enable nue-firstboot.service
+enable nue-swap.service
+enable systemd-networkd.service
+enable systemd-resolved.service

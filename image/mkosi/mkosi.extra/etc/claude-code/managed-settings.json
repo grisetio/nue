@@ -1,0 +1,17 @@
+{
+  "env": {
+    "NUE_AGENT": "claude"
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/lib/nue/agent-shell.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

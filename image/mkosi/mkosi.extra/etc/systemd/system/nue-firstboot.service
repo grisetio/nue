@@ -1,0 +1,12 @@
+[Unit]
+Description=Grow the nue root volume and create host identity
+After=local-fs.target
+Before=nue-swap.service ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/nue-firstboot
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,706 @@
+#!/usr/bin/python3
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import errno
+import glob
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import stat
+import string
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+
+SPACES_DIR = "/tmp/nue-spaces"
+SOCKET_PATH = f"{SPACES_DIR}/ctl.sock"
+KEY_DIR = f"{SPACES_DIR}/by-key"
+CACHE_DIR = os.path.expanduser("~/.cache/nue/spaces")
+PASSWORD_FILE = os.path.expanduser("~/.config/nue/vncpasswd")
+OPENBOX_CONFIG = "/etc/xdg/nue/openbox-rc.xml"
+PANEL_CONFIG = "/etc/xdg/nue/tint2rc"
+SLICE_PREFIX = "nue-space-"
+FIRST_DISPLAY = 100
+FIRST_PORT = 5910
+MAX_SPACES = 40
+KEEP_SECONDS = 1800
+KEEP_MAX = 3
+SWEEP_SECONDS = 3
+AGENTS = frozenset({"claude", "codex"})
+TMUX_SERVER = "tmux: server"
+SIGNAL_FORWARDER = "timeout"
+SESSION_VARIABLES = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+SESSION_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
+VNC_STORAGE_KEY = bytes((23, 82, 107, 6, 35, 78, 88, 7))
+VNC_AUTH = 2
+REQUEST_ERRORS = (
+    AttributeError,
+    LookupError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
+
+
+def display(n: int) -> str:
+    return f":{FIRST_DISPLAY + n}"
+
+
+def x_socket(n: int) -> str:
+    return f"/tmp/.X11-unix/X{FIRST_DISPLAY + n}"
+
+
+def port(n: int) -> int:
+    return FIRST_PORT + n
+
+
+def slice_name(n: int) -> str:
+    return f"{SLICE_PREFIX}{n}.slice"
+
+
+def cache_dir(n: int) -> str:
+    return os.path.join(CACHE_DIR, str(n))
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def in_space(
+    n: int, argv: list[str], cwd: str | None = None, unit: str | None = None
+) -> None:
+    command = [
+        "systemd-run",
+        "--user",
+        "--quiet",
+        "--collect",
+        "--expand-environment=no",
+        f"--slice={slice_name(n)}",
+        "-E",
+        f"DISPLAY={display(n)}",
+    ]
+    if cwd:
+        command.append(f"--working-directory={cwd}")
+    if unit:
+        command += [f"--unit={unit}", "--property=ExitType=cgroup"]
+    done = subprocess.run([*command, "--", *argv], capture_output=True, check=False)
+    if done.returncode != 0:
+        reason = done.stderr.decode(errors="replace").strip()
+        raise RuntimeError(
+            f"cannot start {argv[0]}: {reason or f'exit {done.returncode}'}"
+        )
+
+
+def reversed_bits(key: bytes) -> bytes:
+    return bytes(int(f"{byte:08b}"[::-1], 2) for byte in key)
+
+
+def des(key: bytes, data: bytes, encrypt: bool) -> bytes:
+    crypto = ctypes.CDLL("libcrypto.so.3")
+    crypto.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    crypto.EVP_des_ede3_ecb.restype = ctypes.c_void_p
+    context = ctypes.c_void_p(crypto.EVP_CIPHER_CTX_new())
+    cipher = ctypes.c_void_p(crypto.EVP_des_ede3_ecb())
+    output = ctypes.create_string_buffer(len(data) + 8)
+    length = ctypes.c_int()
+    try:
+        ready = (
+            crypto.EVP_CipherInit_ex(
+                context, cipher, None, reversed_bits(key) * 3, None, int(encrypt)
+            )
+            and crypto.EVP_CIPHER_CTX_set_padding(context, 0)
+            and crypto.EVP_CipherUpdate(
+                context, output, ctypes.byref(length), data, len(data)
+            )
+        )
+        if not ready:
+            raise RuntimeError("OpenSSL refused the DES operation")
+    finally:
+        crypto.EVP_CIPHER_CTX_free(context)
+    return output.raw[: length.value]
+
+
+def ensure_password() -> None:
+    if os.path.exists(PASSWORD_FILE):
+        return
+    alphabet = string.ascii_letters + string.digits
+    password = "".join(secrets.choice(alphabet) for _ in range(8)).encode()
+    os.makedirs(os.path.dirname(PASSWORD_FILE), mode=0o700, exist_ok=True)
+    staged = f"{PASSWORD_FILE}.new"
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(staged)
+    with open(
+        os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    ) as target:
+        target.write(des(VNC_STORAGE_KEY, password, encrypt=True))
+    os.replace(staged, PASSWORD_FILE)
+
+
+def read_password() -> bytes:
+    with open(PASSWORD_FILE, "rb") as source:
+        stored = source.read(8)
+    if len(stored) != 8:
+        raise OSError(f"{PASSWORD_FILE} is not complete")
+    return des(VNC_STORAGE_KEY, stored, encrypt=False)
+
+
+def watch(vnc_port: int) -> None:
+    password = read_password()
+    with (
+        socket.create_connection(("127.0.0.1", vnc_port)) as connection,
+        connection.makefile("rb") as stream,
+    ):
+
+        def receive(size: int) -> bytes:
+            data = stream.read(size)
+            if len(data) != size:
+                raise ConnectionError(
+                    f"the X server on port {vnc_port} closed the connection"
+                )
+            return data
+
+        receive(12)
+        connection.sendall(b"RFB 003.008\n")
+        offered = receive(receive(1)[0])
+        if VNC_AUTH not in offered:
+            raise ValueError(f"port {vnc_port} does not offer VNC authentication")
+        connection.sendall(bytes([VNC_AUTH]))
+        connection.sendall(des(password, receive(16), encrypt=True))
+        if receive(4) != bytes(4):
+            raise ValueError(f"port {vnc_port} rejected the VNC password")
+        connection.sendall(b"\x01")
+        with contextlib.suppress(ConnectionError):
+            while connection.recv(65536):
+                pass
+
+
+def keep_awake(vnc_port: int, attempts: int = 20, pause: float = 0.5) -> None:
+    reason: Exception | None = None
+    for _ in range(attempts):
+        try:
+            watch(vnc_port)
+            return
+        except ValueError as error:
+            reason = error
+            break
+        except OSError as error:
+            reason = error
+            time.sleep(pause)
+    log(f"no viewer on port {vnc_port}, so its screen can drop to 1 FPS: {reason}")
+
+
+def process_name(pid: int) -> str:
+    with open(f"/proc/{pid}/comm", errors="replace") as source:
+        return source.read().strip()
+
+
+def process_stat(pid: int) -> tuple[int, str]:
+    with open(f"/proc/{pid}/stat", errors="replace") as source:
+        fields = source.read().rsplit(")", 1)[1].split()
+    return int(fields[1]), fields[19]
+
+
+def process_cgroup(pid: int) -> str:
+    with open(f"/proc/{pid}/cgroup", errors="replace") as source:
+        return source.read()
+
+
+def read_environs() -> dict[int, bytes]:
+    envs: dict[int, bytes] = {}
+    mine = os.getuid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != mine:
+                continue
+            with open(f"/proc/{entry}/environ", "rb") as source:
+                envs[int(entry)] = b"\0" + source.read() + b"\0"
+        except OSError:
+            continue
+    return envs
+
+
+def has_any(environ: bytes, needles: tuple[bytes, ...]) -> bool:
+    return any(needle in environ for needle in needles)
+
+
+def nearest_agent(pid: int, envs: dict[int, bytes]) -> int:
+    try:
+        while pid in envs and process_name(pid) not in AGENTS:
+            pid = process_stat(pid)[0]
+    except OSError:
+        return 0
+    return pid
+
+
+def on_display(n: int, key: str = "", kept: bool = False) -> dict[int, str]:
+    screens = tuple(
+        f"\0DISPLAY={display(n)}{suffix}\0".encode() for suffix in ("", ".0")
+    )
+    sessions = (
+        tuple(f"\0{name}={key}\0".encode() for name in SESSION_VARIABLES) if key else ()
+    )
+    envs = read_environs()
+    found: dict[int, str] = {}
+    for pid, environ in envs.items():
+        if not has_any(environ, screens):
+            continue
+        try:
+            if f"/{slice_name(n)}/" in process_cgroup(pid):
+                continue
+            if not kept:
+                if process_name(pid) in (TMUX_SERVER, SIGNAL_FORWARDER):
+                    continue
+                if has_any(envs.get(nearest_agent(pid, envs), b""), screens):
+                    continue
+            parent, found[pid] = process_stat(pid)
+            while has_any(envs.get(parent, b""), sessions):
+                name = process_name(parent)
+                if name in AGENTS or name == TMUX_SERVER:
+                    break
+                grandparent, started = process_stat(parent)
+                if name != SIGNAL_FORWARDER:
+                    found[parent] = started
+                parent = grandparent
+        except OSError:
+            continue
+    return found
+
+
+def signal_if_same(pid: int, started: str, number: int) -> None:
+    try:
+        handle = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        if process_stat(pid)[1] == started:
+            signal.pidfd_send_signal(handle, number)
+    except OSError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def sweep(n: int, key: str = "") -> None:
+    deadline = time.monotonic() + SWEEP_SECONDS
+    asked: dict[int, str] = {}
+    while remaining := on_display(n, key):
+        fresh = {
+            pid: started
+            for pid, started in remaining.items()
+            if asked.get(pid) != started
+        }
+        if fresh:
+            log(f"space {n}: stopping {sorted(fresh)}")
+        for pid, started in fresh.items():
+            signal_if_same(pid, started, signal.SIGTERM)
+        asked.update(fresh)
+        if time.monotonic() > deadline:
+            for _ in range(2):
+                for pid, started in on_display(n, key).items():
+                    signal_if_same(pid, started, signal.SIGKILL)
+                time.sleep(0.1)
+            return
+        time.sleep(0.1)
+
+
+def port_in_use(n: int) -> bool:
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port(n)))
+        except OSError:
+            return True
+    return False
+
+
+def abstract_socket_in_use(n: int) -> bool:
+    if sys.platform != "linux":
+        return False
+    with socket.socket(socket.AF_UNIX) as probe:
+        try:
+            probe.bind(f"\0{x_socket(n)}")
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                return True
+            raise
+    return False
+
+
+def x_server_runs(n: int) -> bool:
+    return port_in_use(n) and os.path.exists(x_socket(n))
+
+
+def taken(n: int) -> bool:
+    if port_in_use(n) or os.path.exists(x_socket(n)) or abstract_socket_in_use(n):
+        return True
+    if on_display(n, kept=True):
+        return True
+    shutil.rmtree(cache_dir(n), ignore_errors=True)
+    return os.path.exists(cache_dir(n))
+
+
+def wait_until(ready: Callable[[], bool], seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while not ready():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def xvnc_command(n: int) -> list[str]:
+    command = [
+        "Xvnc",
+        display(n),
+        "-geometry",
+        "1440x900",
+        "-depth",
+        "24",
+        "-localhost",
+        "-rfbport",
+        str(port(n)),
+        "-SecurityTypes",
+        "VncAuth",
+        "-PasswordFile",
+        PASSWORD_FILE,
+        "-AlwaysShared",
+        "-AcceptSetDesktopSize=0",
+        "-desktop",
+        f"{os.uname().nodename} space {n}",
+    ]
+    for node in sorted(glob.glob("/dev/dri/renderD*"))[:1]:
+        command += ["-rendernode", node]
+    return command
+
+
+def key_file(key: str) -> str:
+    return os.path.join(KEY_DIR, key)
+
+
+def waiting_file(key: str, n: int) -> str:
+    return f"{key_file(key)}.{n}"
+
+
+def remove_if_owned(path: str, n: int) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        with open(path) as source:
+            owner = source.read()
+        if owner == f"{display(n)}\n":
+            os.remove(path)
+
+
+class Spaces:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.live: dict[int, str] = {}
+        self.free = dict.fromkeys(range(1, MAX_SPACES + 1))
+        self.keys: dict[int, str] = {}
+        self.waiting: dict[int, threading.Event] = {}
+
+    def create(self, label: str, key: str = "") -> int:
+        with self.lock:
+            n = next(
+                (candidate for candidate in self.free if not taken(candidate)), None
+            )
+            if n is None:
+                raise RuntimeError(f"all {MAX_SPACES} spaces are in use")
+            del self.free[n]
+            self.live[n] = label
+        started = False
+        try:
+            self.start(n, key)
+            started = True
+        finally:
+            if not started:
+                self.destroy(n)
+        return n
+
+    def start(self, n: int, key: str) -> None:
+        ensure_password()
+        os.makedirs(cache_dir(n), mode=0o700)
+        in_space(n, xvnc_command(n))
+        if not wait_until(lambda: x_server_runs(n), 10):
+            raise RuntimeError(f"the X server of space {n} did not start")
+        threading.Thread(target=keep_awake, args=(port(n),), daemon=True).start()
+        in_space(n, ["openbox", "--config-file", OPENBOX_CONFIG])
+        in_space(n, ["tint2", "-c", PANEL_CONFIG])
+        if SESSION_KEY.fullmatch(key):
+            with self.lock:
+                self.keys[n] = key
+                self.publish(n, key)
+
+    def publish(self, n: int, key: str) -> None:
+        os.makedirs(KEY_DIR, mode=0o700, exist_ok=True)
+        staged = os.path.join(KEY_DIR, f".{key}")
+        with open(staged, "w") as target:
+            target.write(f"{display(n)}\n")
+        os.replace(staged, key_file(key))
+
+    def destroy(self, n: int) -> None:
+        with self.lock:
+            key = self.keys.pop(n, "")
+            if key:
+                remove_if_owned(key_file(key), n)
+        sweep(n, key)
+        subprocess.run(
+            ["systemctl", "--user", "stop", slice_name(n)],
+            capture_output=True,
+            check=False,
+        )
+        shutil.rmtree(cache_dir(n), ignore_errors=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(x_socket(n))
+        with self.lock:
+            self.live.pop(n, None)
+            self.free[n] = None
+
+    def release(self, n: int) -> None:
+        with contextlib.suppress(OSError):
+            if n in self.keys and x_server_runs(n) and not self.wait(n):
+                return
+        self.destroy(n)
+
+    def wait(self, n: int) -> bool:
+        with self.lock:
+            key = self.keys[n]
+            with open(waiting_file(key, n), "w") as target:
+                target.write(f"{display(n)}\n")
+            remove_if_owned(key_file(key), n)
+            ended = self.waiting[n] = threading.Event()
+            for oldest in list(self.waiting.values())[:-KEEP_MAX]:
+                oldest.set()
+        ended.wait(KEEP_SECONDS)
+        with self.lock:
+            if self.waiting.get(n) is not ended:
+                return False
+            del self.waiting[n]
+            os.remove(waiting_file(key, n))
+        return True
+
+    def take_back(self, key: str) -> int | None:
+        with self.lock:
+            for n, ended in reversed(list(self.waiting.items())):
+                if self.keys[n] != key:
+                    continue
+                if x_server_runs(n):
+                    os.replace(waiting_file(key, n), key_file(key))
+                    del self.waiting[n]
+                    ended.set()
+                    return n
+                ended.set()
+        return None
+
+
+SPACES = Spaces()
+
+
+class Session(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        self.space: int | None = None
+        try:
+            for line in self.rfile:
+                try:
+                    reply = self.answer(json.loads(line))
+                except REQUEST_ERRORS as error:
+                    reply = {"error": str(error) or type(error).__name__}
+                self.wfile.write(json.dumps(reply).encode() + b"\n")
+        finally:
+            if self.space is not None:
+                SPACES.release(self.space)
+
+    def answer(self, message: dict) -> dict:
+        operation = message.get("op")
+        if operation == "list":
+            return {
+                "spaces": {str(n): label for n, label in sorted(SPACES.live.items())}
+            }
+        if operation == "create" and self.space is None:
+            key = message.get("key") or ""
+            label = message.get("label") or "agent"
+            self.space = SPACES.take_back(key) or SPACES.create(label, key)
+            return {
+                "n": self.space,
+                "display": display(self.space),
+                "port": port(self.space),
+            }
+        if operation == "run" and self.space is not None:
+            in_space(
+                self.space, message["argv"], message.get("cwd"), message.get("unit")
+            )
+            return {"ok": True}
+        raise ValueError(f"unexpected request {operation!r}")
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def require_own_directory() -> None:
+    try:
+        status = os.lstat(SPACES_DIR)
+    except FileNotFoundError:
+        sys.exit(
+            f"nue-space: {SPACES_DIR} does not exist, so nue-spaced.service is not running"
+        )
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid():
+        sys.exit(
+            f"nue-space: {SPACES_DIR} belongs to another user; remove it with "
+            f"'sudo rm -rf {SPACES_DIR}'"
+        )
+
+
+def clear_previous_spaces() -> None:
+    for path in glob.glob(f"{KEY_DIR}/*"):
+        with open(path) as source:
+            match = re.fullmatch(rf":({FIRST_DISPLAY // 100}\d\d)\s*", source.read())
+        if match:
+            sweep(
+                int(match[1]) - FIRST_DISPLAY, os.path.basename(path).partition(".")[0]
+            )
+        os.remove(path)
+    subprocess.run(
+        ["systemctl", "--user", "stop", f"{SLICE_PREFIX}*.slice"],
+        capture_output=True,
+        check=False,
+    )
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+
+
+def serve() -> None:
+    os.makedirs(SPACES_DIR, mode=0o700, exist_ok=True)
+    require_own_directory()
+    os.chmod(SPACES_DIR, 0o700)
+    ensure_password()
+    clear_previous_spaces()
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(SOCKET_PATH)
+    with Server(SOCKET_PATH, Session) as server:
+        os.chmod(SOCKET_PATH, 0o600)
+        server.serve_forever()
+
+
+def connect() -> socket.socket:
+    require_own_directory()
+    connection = socket.socket(socket.AF_UNIX)
+    try:
+        connection.connect(SOCKET_PATH)
+    except OSError:
+        connection.close()
+        raise
+    return connection
+
+
+def request(connection: socket.socket, message: dict) -> dict:
+    connection.sendall(json.dumps(message).encode() + b"\n")
+    with connection.makefile() as stream:
+        reply = json.loads(stream.readline())
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply
+
+
+def live_spaces() -> dict[int, str]:
+    with connect() as connection:
+        spaces = request(connection, {"op": "list"})["spaces"]
+    return {int(n): label for n, label in spaces.items()}
+
+
+def list_spaces() -> None:
+    for n, label in live_spaces().items():
+        print(f"{n}\t{display(n)}\t{port(n)}\t{label}")
+
+
+def view(n: int) -> None:
+    viewer = [
+        "xtigervncviewer",
+        "-FullScreen",
+        "-ViewOnly",
+        "-PasswordFile",
+        PASSWORD_FILE,
+    ]
+    os.execvp(viewer[0], [*viewer, f"localhost::{port(n)}"])
+
+
+def menu_item(label: str, command: str) -> str:
+    text = html.escape(label).replace("_", "__")
+    return (
+        f'<item label="{text}"><action name="Execute">'
+        f"<command>{html.escape(command)}</command></action></item>"
+    )
+
+
+def menu() -> None:
+    try:
+        spaces = live_spaces()
+    except (OSError, SystemExit):
+        spaces = {}
+    screens = [
+        menu_item(f"{n}  {label}", f"nue-space view {n}") for n, label in spaces.items()
+    ]
+    lines = [
+        "<openbox_pipe_menu>",
+        '<separator label="Agent screens"/>',
+        *(screens or ['<item label="None"/>']),
+        "<separator/>",
+        menu_item("Browser", "/usr/local/bin/google-chrome"),
+        menu_item("Terminal", "xterm"),
+        "</openbox_pipe_menu>",
+    ]
+    print("\n".join(lines))
+
+
+def hold() -> None:
+    with connect() as connection:
+        print(
+            json.dumps(request(connection, {"op": "create", "label": "held"})),
+            flush=True,
+        )
+        try:
+            input("Press Enter or Ctrl+C to close this space. ")
+        except EOFError:
+            sys.exit("nue-space: hold needs an open standard input")
+        except KeyboardInterrupt:
+            sys.exit(130)
+
+
+def main(argv: list[str]) -> int:
+    match argv:
+        case ["daemon"]:
+            serve()
+        case ["list"]:
+            list_spaces()
+        case ["view", number] if number.isdecimal() and 1 <= int(number) <= MAX_SPACES:
+            view(int(number))
+        case ["menu"]:
+            menu()
+        case ["hold"]:
+            hold()
+        case ["password"]:
+            print(read_password().rstrip(b"\0").decode())
+        case _:
+            print(
+                "usage: nue-space daemon | list | view <n> | menu | hold | password",
+                file=sys.stderr,
+            )
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, RuntimeError) as failure:
+        sys.exit(f"nue-space: {failure}")
