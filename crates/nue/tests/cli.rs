@@ -1,10 +1,11 @@
+mod support;
+
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+use support::{assert_exit, command, document, repository_file, run, text, write_program};
 use tempfile::TempDir;
 
 const FAKE_MKOSI: &str = r#"#!/bin/sh
@@ -22,40 +23,6 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 "#;
-
-fn repository_file(relative: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    fs::canonicalize(root.join(relative)).expect("the repository has the file")
-}
-
-fn command(arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nue"));
-    command.args(arguments).stdin(Stdio::null());
-    command
-}
-
-fn run(arguments: &[&str]) -> Output {
-    command(arguments).output().expect("nue starts")
-}
-
-#[track_caller]
-fn assert_exit(output: &Output, status: i32) {
-    assert_eq!(
-        output.status.code(),
-        Some(status),
-        "stdout: {}\nstderr: {}",
-        text(&output.stdout),
-        text(&output.stderr)
-    );
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).expect("UTF-8 output")
-}
-
-fn document(output: &Output) -> Json {
-    serde_json::from_slice(&output.stdout).expect("JSON output")
-}
 
 fn image_command<'a>(verb: &'a str, more: &[&'a str]) -> Vec<String> {
     let config = repository_file("image/wild-vm.toml");
@@ -207,22 +174,6 @@ impl Builder {
     }
 }
 
-fn write_program(path: &Path, contents: &str) {
-    let mut shell = Command::new("/bin/sh")
-        .args([
-            OsStr::new("-c"),
-            OsStr::new(r#"cat >"$1" && chmod +x "$1""#),
-        ])
-        .args([OsStr::new("sh"), path.as_os_str()])
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("shell starts");
-    let mut input = shell.stdin.take().expect("piped input");
-    input.write_all(contents.as_bytes()).expect("write program");
-    drop(input);
-    assert!(shell.wait().expect("shell ends").success());
-}
-
 #[test]
 fn help_and_version_succeed_on_standard_output() {
     let version = run(&["--version"]);
@@ -239,6 +190,10 @@ fn help_and_version_succeed_on_standard_output() {
         &["image", "build", "--help"],
         &["image", "unwrap-kernel", "--help"],
         &["doctor", "--help"],
+        &["host", "validate", "--help"],
+        &["firewall", "render", "--help"],
+        &["vm", "stop", "--help"],
+        &["arbiter", "switch", "--help"],
     ] {
         let output = run(arguments);
         assert_exit(&output, 0);
@@ -258,6 +213,10 @@ fn usage_errors_exit_two_on_standard_error() {
         &["image", "unwrap-kernel"],
         &["doctor", "--promote", "--skip-network"],
         &["doctor", "--min-kernel", "6.8"],
+        &["host", "validate"],
+        &["firewall", "render", "--config", "a", "--backend", "x"],
+        &["vm", "start"],
+        &["arbiter", "switch", "--config", "a", "--mode", "x"],
     ] {
         let output = run(arguments);
         assert_exit(&output, 2);

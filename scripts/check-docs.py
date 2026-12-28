@@ -10,7 +10,7 @@ import subprocess
 import sys
 from typing import Any
 
-SKIP_DIRS = {".git", ".direnv", ".run", ".work", "__pycache__", "target"}
+SKIP_DIRS = {".build", ".git", ".direnv", ".run", ".work", "__pycache__", "target"}
 ALLOWED_MD = {"README.md", "AGENTS.md", "SECURITY.md"}
 COMMAND_DOCS = ("README.md", "AGENTS.md", "SECURITY.md")
 FIXTURE_PARTS = ("tests", "fixtures")

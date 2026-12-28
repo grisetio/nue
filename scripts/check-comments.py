@@ -4,13 +4,18 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import re
 import sys
 import tokenize
 
-SKIP_DIRS = {".git", ".direnv", ".run", ".work", "__pycache__", "target"}
+SKIP_DIRS = {".build", ".git", ".direnv", ".run", ".work", "__pycache__", "target"}
 FIXTURE_PARTS = ("tests", "fixtures")
 CODE_EXTENSIONS = {".rs", ".swift", ".py", ".sh", ".nix", ".yml", ".yaml"}
 CODE_FILENAMES = {"Justfile"}
+SWIFT_MANIFEST_FILENAME = "Package.swift"
+SWIFT_TOOLS_VERSION_RE = re.compile(
+    r"// swift-tools-version: [0-9]+\.[0-9]+(?:\.[0-9]+)?"
+)
 
 
 def is_fixture(rel: pathlib.Path) -> bool:
@@ -165,6 +170,14 @@ def find_c_style_comments(text: str) -> list[int]:
     return sorted(set(lines))
 
 
+def has_swift_tools_version(path: pathlib.Path, text: str) -> bool:
+    first_line = text.split("\n", 1)[0]
+    return (
+        path.name == SWIFT_MANIFEST_FILENAME
+        and SWIFT_TOOLS_VERSION_RE.fullmatch(first_line) is not None
+    )
+
+
 def find_nix_comments(text: str) -> list[int]:
     lines: list[int] = []
     in_double = False
@@ -235,7 +248,10 @@ def check_file(path: pathlib.Path) -> list[int]:
     if path.suffix == ".nix":
         return find_nix_comments(text)
     if path.suffix in {".rs", ".swift"}:
-        return find_c_style_comments(text)
+        lines = find_c_style_comments(text)
+        if has_swift_tools_version(path, text):
+            lines.remove(1)
+        return lines
     return find_hash_comments(
         text, allow_shebang=path.suffix == ".sh" or kind == "shell"
     )

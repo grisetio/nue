@@ -17,6 +17,7 @@
         fileset = lib.fileset.unions [
           ./Cargo.toml
           ./Cargo.lock
+          ./config
           ./crates
           ./image
         ];
@@ -71,9 +72,13 @@
       };
     });
 
-    checks = forAllSystems (pkgs: {
+    checks = forAllSystems (pkgs: let
+      parsedToml = name: path: pkgs.writeText "${name}.json" (builtins.toJSON (lib.importTOML path));
+    in {
       package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      manifest-toml = pkgs.writeText "wild-vm.json" (builtins.toJSON (lib.importTOML ./image/wild-vm.toml));
+      manifest-toml = parsedToml "wild-vm" ./image/wild-vm.toml;
+      host-linux-toml = parsedToml "host-linux" ./config/host-linux.toml;
+      host-darwin-toml = parsedToml "host-darwin" ./config/host-darwin.toml;
     });
 
     formatter = forAllSystems (pkgs: pkgs.alejandra);
