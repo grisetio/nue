@@ -1,0 +1,89 @@
+schema_version = 1
+
+[host]
+name = "linux-gpu-1"
+arch = "arm64"
+state_dir = "/var/lib/nue"
+
+[hypervisor]
+kind = "cloud-hypervisor"
+binary = "cloud-hypervisor"
+guest_kind = "linux"
+vcpus = 16
+memory_mib = 98304
+disk_path = "/srv/nue/wild.raw"
+disk_io = "auto"
+kernel_path = "/srv/nue/images/nue-wild-arm64.Image"
+initrd_path = "/srv/nue/images/nue-wild-arm64.initrd.img"
+cmdline = "root=LABEL=nue-root rw console=ttyAMA0 systemd.firstboot=no"
+image_metadata_path = "/srv/nue/images/nue-wild-arm64.meta.json"
+api_socket = "/var/lib/nue/cloud-hypervisor.sock"
+serial_log = "/var/lib/nue/serial.log"
+vsock_cid = 3
+vsock_socket = "/var/lib/nue/vsock.sock"
+min_ch_version = "55.0"
+
+[network]
+mode = "tap"
+mac_address = "52:54:00:00:00:01"
+dhcp_provider = "systemd-networkd"
+
+[firewall]
+backend = "nftables"
+enforcement = "required"
+table_or_anchor = "nue_wild_boundary"
+vm_subnet = "10.200.0.0/24"
+vm_gateway_ip = "10.200.0.1"
+vm_interface = "nue-tap0"
+uplink_interface = "eth0"
+ipv6_mode = "drop"
+allow_dhcp = true
+allow_dns = true
+extra_deny_cidrs = ["203.0.113.0/24"]
+
+[[firewall.allowlist]]
+label = "cache"
+cidr = "10.0.0.10/32"
+protocol = "tcp"
+ports = [8443]
+
+[[firewall.allowlist]]
+label = "broker"
+cidr = "100.64.0.10/32"
+protocol = "tcp"
+ports = [443]
+egress_interface = "tailscale0"
+
+[inference]
+default_profile = "default"
+start_cmd = ["/usr/local/libexec/nue-inference", "start"]
+park_cmd = ["/usr/local/libexec/nue-inference", "park"]
+resume_cmd = ["/usr/local/libexec/nue-inference", "resume"]
+stop_cmd = ["/usr/local/libexec/nue-inference", "stop"]
+health_cmd = ["/usr/local/libexec/nue-inference", "health"]
+memory_cmd = ["/usr/local/libexec/nue-inference", "memory"]
+
+[turns]
+mode = "http"
+url = "http://127.0.0.1:7979/v1/turns"
+max_stale_secs = 10
+
+[admission]
+mode = "http"
+close_url = "http://127.0.0.1:7979/v1/admission/close"
+open_url = "http://127.0.0.1:7979/v1/admission/open"
+
+[arbiter]
+socket_path = "/var/lib/nue/arbiter.sock"
+http_bind = "127.0.0.1:7878"
+auth_token_file = "/var/lib/nue/arbiter.token"
+require_admission_fence = true
+
+[timeouts]
+drain_timeout_secs = 1800
+drain_poll_interval_ms = 500
+vm_start_timeout_secs = 60
+vm_shutdown_timeout_secs = 60
+inference_stop_timeout_secs = 30
+inference_start_timeout_secs = 120
+health_timeout_secs = 5

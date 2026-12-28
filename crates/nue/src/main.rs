@@ -1,8 +1,12 @@
+mod arbiter;
 mod args;
 mod cli;
 mod doctor;
 mod files;
+mod host;
+mod hypervisor;
 mod image;
+mod network;
 
 use std::env;
 use std::io::{self, Write};

@@ -1,0 +1,77 @@
+schema_version = 1
+
+[host]
+name = "mac-studio-1"
+arch = "arm64"
+state_dir = "/Users/Shared/nue/state"
+
+[hypervisor]
+kind = "virtualization-framework"
+binary = "nue-vz"
+guest_kind = "linux"
+vcpus = 24
+memory_mib = 196608
+disk_path = "/Users/Shared/nue/wild.raw"
+kernel_path = "/Users/Shared/nue/images/nue-wild-arm64.Image"
+initrd_path = "/Users/Shared/nue/images/nue-wild-arm64.initrd.img"
+cmdline = "root=LABEL=nue-root rw console=hvc0 systemd.firstboot=no"
+image_metadata_path = "/Users/Shared/nue/images/nue-wild-arm64.meta.json"
+api_socket = "/Users/Shared/nue/state/nue-vz.sock"
+serial_log = "/Users/Shared/nue/state/serial.log"
+vsock_cid = 3
+
+[network]
+mode = "vz-nat"
+mac_address = "52:54:00:00:00:02"
+dhcp_provider = "vmnet"
+
+[firewall]
+backend = "pf"
+enforcement = "required"
+table_or_anchor = "com.nue.wild-boundary"
+vm_subnet = "10.201.0.0/24"
+vm_gateway_ip = "10.201.0.1"
+vm_interface = "bridge100"
+uplink_interface = "en0"
+ipv6_mode = "drop"
+allow_dhcp = true
+allow_dns = true
+extra_deny_cidrs = ["203.0.113.0/24"]
+
+[[firewall.allowlist]]
+label = "cache"
+cidr = "10.0.0.10/32"
+protocol = "tcp"
+ports = [8443]
+
+[inference]
+default_profile = "default"
+start_cmd = ["/usr/local/libexec/nue-inference", "start"]
+park_cmd = ["/usr/local/libexec/nue-inference", "park"]
+resume_cmd = ["/usr/local/libexec/nue-inference", "resume"]
+stop_cmd = ["/usr/local/libexec/nue-inference", "stop"]
+health_cmd = ["/usr/local/libexec/nue-inference", "health"]
+memory_cmd = ["/usr/local/libexec/nue-inference", "memory"]
+
+[turns]
+mode = "command"
+command = ["/usr/local/libexec/nue-turns"]
+max_stale_secs = 10
+
+[admission]
+mode = "command"
+close_cmd = ["/usr/local/libexec/nue-admission", "close"]
+open_cmd = ["/usr/local/libexec/nue-admission", "open"]
+
+[arbiter]
+socket_path = "/Users/Shared/nue/state/arbiter.sock"
+require_admission_fence = true
+
+[timeouts]
+drain_timeout_secs = 1800
+drain_poll_interval_ms = 500
+vm_start_timeout_secs = 60
+vm_shutdown_timeout_secs = 60
+inference_stop_timeout_secs = 30
+inference_start_timeout_secs = 120
+health_timeout_secs = 5

@@ -52,6 +52,56 @@ class CheckScriptsTest(unittest.TestCase):
             self.assertTrue(any("pytool:2" in err for err in errors))
             self.assertTrue(any("shtool:2" in err for err in errors))
 
+    def test_swift_tools_version_is_allowed_only_on_manifest_line_one(self) -> None:
+        directive = "// swift-tools-version: 5.10\n"
+        cases = {
+            "Package.swift": {
+                directive + "import PackageDescription\n": [],
+                "// swift-tools-version: 6.1.2\nimport PackageDescription\n": [],
+                directive + "// nope\n": [2],
+                directive + "let a = 1 // nope\n": [2],
+                directive + directive: [2],
+                "\n" + directive: [2],
+                "import PackageDescription\n" + directive: [2],
+                "// swift-tools-version: 5.10 nope\n": [1],
+                "// swift-tools-version: 5.10 /* nope */\n": [1],
+                "// swift-tools-version: 5\n": [1],
+                "// swift-tools-version:5.10\n": [1],
+                " " + directive: [1],
+                "/// swift-tools-version: 5.10\n": [1],
+                "// nope\n": [1],
+                "/* nope */\n": [1],
+            },
+            "Other.swift": {
+                directive + "let a = 1\n": [1],
+                "let a = 1\n": [],
+            },
+        }
+        for name, texts in cases.items():
+            for text, lines in texts.items():
+                with (
+                    self.subTest(name=name, text=text),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    base = pathlib.Path(tmp)
+                    (base / name).write_text(text, encoding="utf-8")
+                    found = [
+                        int(error.split(":")[1])
+                        for error in check_comments.check_root(base)
+                    ]
+                    self.assertEqual(found, lines)
+
+    def test_swift_build_directory_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            (base / "README.md").write_text("ok\n", encoding="utf-8")
+            build = base / "macos" / "nue-vz" / ".build" / "checkouts"
+            build.mkdir(parents=True)
+            (build / "Generated.swift").write_text("// generated\n", encoding="utf-8")
+            (build / "NOTES.md").write_text("generated\n", encoding="utf-8")
+            self.assertEqual(check_comments.check_root(base), [])
+            self.assertEqual(check_docs.check_root(base), [])
+
     def test_extra_markdown_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = pathlib.Path(tmp)

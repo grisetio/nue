@@ -6,3 +6,5 @@ __pycache__/
 result
 result-*
 target/
+macos/nue-vz/.build/
+.swiftpm/
