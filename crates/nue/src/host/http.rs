@@ -1,3 +1,5 @@
+use super::token::BearerToken;
+use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -148,6 +150,12 @@ pub enum WireError {
     Failed(String),
 }
 
+impl WireError {
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::TimedOut | Self::Closed)
+    }
+}
+
 impl fmt::Display for WireError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -166,6 +174,30 @@ impl From<io::Error> for WireError {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::TimedOut,
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Self::Closed,
             _ => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl CallError {
+    fn new(is_transient: bool, problem: String) -> Self {
+        if is_transient {
+            Self::Transient(problem)
+        } else {
+            Self::Permanent(problem)
+        }
+    }
+}
+
+impl From<CallError> for String {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Transient(problem) | CallError::Permanent(problem) => problem,
         }
     }
 }
@@ -260,14 +292,22 @@ impl Connection {
         Ok(Self::new(stream, timeout))
     }
 
-    pub fn open(endpoint: &Endpoint, timeout: Duration) -> Result<Self, String> {
+    pub fn open(endpoint: &Endpoint, timeout: Duration) -> Result<Self, CallError> {
+        let deadline = Instant::now() + timeout;
         let stream = Stream::connect(endpoint, timeout)
             .and_then(|stream| {
                 stream.set_nonblocking(true)?;
                 Ok(stream)
             })
-            .map_err(|error| format!("cannot connect to {endpoint}: {error}"))?;
-        Ok(Self::new(stream, timeout))
+            .map_err(|error| {
+                let problem = format!("cannot connect to {endpoint}: {error}");
+                let is_refused = error.kind() == io::ErrorKind::ConnectionRefused;
+                CallError::new(is_refused || WireError::from(error).is_transient(), problem)
+            })?;
+        Ok(Self {
+            deadline,
+            ..Self::new(stream, timeout)
+        })
     }
 
     fn left(&self) -> Result<Duration, WireError> {
@@ -476,12 +516,13 @@ pub struct Call<'a> {
     pub endpoint: &'a Endpoint,
     pub method: &'a str,
     pub target: &'a str,
+    pub token: Option<&'a BearerToken>,
     pub body: Option<&'a Json>,
     pub timeout: Duration,
 }
 
 impl Call<'_> {
-    pub fn send(&self) -> Result<Response, String> {
+    pub fn send(&self) -> Result<Response, CallError> {
         let Self {
             endpoint,
             method,
@@ -495,6 +536,9 @@ impl Call<'_> {
         let mut request = format!(
             "{method} {target} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n"
         );
+        if let Some(token) = self.token {
+            request.push_str(&token.header());
+        }
         let body = self.body.map(Json::to_string);
         if let Some(body) = &body {
             request.push_str(&format!(
@@ -511,10 +555,13 @@ impl Call<'_> {
         connection
             .send(request.as_bytes())
             .and_then(|()| connection.receive_response())
-            .map_err(|error| format!("{method} {target} at {endpoint}: {error}"))
+            .map_err(|error| {
+                let problem = format!("{method} {target} at {endpoint}: {error}");
+                CallError::new(error.is_transient(), problem)
+            })
     }
 
-    pub fn require_success(&self) -> Result<Response, String> {
+    pub fn require_success(&self) -> Result<Response, CallError> {
         let response = self.send()?;
         if response.is_success() {
             return Ok(response);
@@ -524,15 +571,105 @@ impl Call<'_> {
             .filter(|character| !character.is_control())
             .take(200)
             .collect::<String>();
-        Err(format!(
-            "{} {} at {} answered {}: {reason}",
-            self.method, self.target, self.endpoint, response.status
+        Err(CallError::new(
+            matches!(response.status, 502..=504),
+            self.describe(&response.status.to_string(), &reason),
         ))
+    }
+
+    pub fn fetch<T: DeserializeOwned>(&self) -> Result<T, CallError> {
+        let response = self.require_success()?;
+        serde_json::from_slice(&response.body).map_err(|error| {
+            CallError::Permanent(self.describe("unexpected JSON", &error.to_string()))
+        })
+    }
+
+    fn describe(&self, answer: &str, quotation: &str) -> String {
+        let problem = format!(
+            "{} {} at {} answered {answer}",
+            self.method, self.target, self.endpoint
+        );
+        if self.token.is_some() {
+            problem
+        } else {
+            format!("{problem}: {quotation}")
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod fixtures {
+    use super::{Connection, Request, Stream};
+    use serde_json::Value as Json;
+    use std::mem;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    pub fn serve(
+        listener: TcpListener,
+        requests: usize,
+        answer: impl Fn(usize, &Request) -> (u16, Json) + Send + 'static,
+    ) -> JoinHandle<Vec<Request>> {
+        thread::spawn(move || {
+            (0..requests)
+                .map(|index| {
+                    let (stream, _) = listener.accept().expect("connection");
+                    let mut connection =
+                        Connection::accepted(Stream::Tcp(stream), PATIENCE).expect("stream");
+                    let request = connection.receive_request().expect("request");
+                    let (status, reply) = answer(index, &request);
+                    connection.respond(status, &reply).expect("response");
+                    request
+                })
+                .collect()
+        })
+    }
+
+    pub fn serve_replies(replies: Vec<(u16, Json)>) -> (SocketAddr, JoinHandle<Vec<Request>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = serve(listener, replies.len(), move |index, _| {
+            replies[index].clone()
+        });
+        (address, server)
+    }
+
+    pub struct ClosedPort(TcpListener);
+
+    impl ClosedPort {
+        pub fn reserve() -> Self {
+            let mut address: libc::sockaddr_in = unsafe { mem::zeroed() };
+            address.sin_family = libc::sa_family_t::try_from(libc::AF_INET).expect("family");
+            address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+            let length = libc::socklen_t::try_from(mem::size_of_val(&address)).expect("length");
+            let descriptor = unsafe { libc::socket(libc::AF_INET, super::STREAM_SOCKET, 0) };
+            assert!(descriptor >= 0, "socket");
+            let port = Self(unsafe { TcpListener::from_raw_fd(descriptor) });
+            let flagged = unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let bound = unsafe { libc::bind(descriptor, (&raw const address).cast(), length) };
+            assert_eq!((flagged, bound), (0, 0));
+            port
+        }
+
+        pub fn address(&self) -> SocketAddr {
+            self.0.local_addr().expect("address")
+        }
+
+        pub fn open(self) -> TcpListener {
+            assert_eq!(unsafe { libc::listen(self.0.as_raw_fd(), 8) }, 0);
+            self.0
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::token::fixtures::write_token;
+    use super::fixtures::{ClosedPort, serve_replies};
     use super::*;
     use serde_json::json;
     use std::net::TcpListener;
@@ -541,7 +678,7 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    fn answered_with(reply: &'static [u8]) -> (Result<Response, String>, Vec<u8>) {
+    fn answered_with(reply: &'static [u8]) -> (Result<Response, CallError>, Vec<u8>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let endpoint = Endpoint::Tcp(listener.local_addr().expect("address"));
         let server = thread::spawn(move || {
@@ -558,6 +695,7 @@ mod tests {
             endpoint: &endpoint,
             method: "POST",
             target: "/close",
+            token: None,
             body: Some(&json!({"generation": 7})),
             timeout: PATIENCE,
         }
@@ -628,7 +766,7 @@ mod tests {
             ),
             (b"", "closed the connection"),
         ] {
-            let problem = answered_with(reply).0.expect_err("broken");
+            let problem = String::from(answered_with(reply).0.expect_err("broken"));
             assert!(problem.contains(reason), "{problem}");
         }
     }
@@ -718,30 +856,122 @@ mod tests {
 
     #[test]
     fn failures_quote_the_server() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let endpoint = Endpoint::Tcp(listener.local_addr().expect("address"));
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            let mut connection = Connection::new(Stream::Tcp(stream), PATIENCE);
-            connection.receive_request().expect("request");
-            connection
-                .respond(503, &json!({"error": "busy"}))
-                .expect("respond");
-        });
-        let problem = Call {
-            endpoint: &endpoint,
-            method: "GET",
-            target: "/turns",
-            body: None,
-            timeout: PATIENCE,
-        }
-        .require_success()
-        .expect_err("busy");
+        let (address, server) = serve_replies(vec![(503, json!({"error": "busy"}))]);
+        let problem = String::from(fetch(address, None, PATIENCE).expect_err("busy"));
         assert!(
             problem.ends_with("answered 503: {\"error\":\"busy\"}"),
             "{problem}"
         );
         server.join().expect("server");
+    }
+
+    fn fetch(
+        address: SocketAddr,
+        token: Option<&BearerToken>,
+        timeout: Duration,
+    ) -> Result<u64, CallError> {
+        Call {
+            endpoint: &Endpoint::Tcp(address),
+            method: "GET",
+            target: "/turns",
+            token,
+            body: None,
+            timeout,
+        }
+        .fetch()
+    }
+
+    #[test]
+    fn only_a_server_that_may_still_come_up_is_transient() {
+        for (status, is_transient) in [
+            (400, false),
+            (401, false),
+            (403, false),
+            (404, false),
+            (405, false),
+            (409, false),
+            (422, false),
+            (500, false),
+            (502, true),
+            (503, true),
+            (504, true),
+        ] {
+            let (address, server) = serve_replies(vec![(status, json!({}))]);
+            let error = fetch(address, None, PATIENCE).expect_err("a failure");
+            assert_eq!(
+                matches!(error, CallError::Transient(_)),
+                is_transient,
+                "{error:?}"
+            );
+            server.join().expect("server");
+        }
+        let (address, server) = serve_replies(vec![(200, json!("ready"))]);
+        let error = fetch(address, None, PATIENCE).expect_err("not a number");
+        assert!(matches!(error, CallError::Permanent(_)), "{error:?}");
+        server.join().expect("server");
+        for (reply, is_transient) in [
+            (&b""[..], true),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", true),
+            (b"SSH-2.0-x\r\n\r\n", false),
+        ] {
+            let error = answered_with(reply).0.expect_err("a broken reply");
+            assert_eq!(
+                matches!(error, CallError::Transient(_)),
+                is_transient,
+                "{error:?}"
+            );
+        }
+        let closed = ClosedPort::reserve();
+        let refused = fetch(closed.address(), None, PATIENCE).expect_err("refused");
+        assert!(matches!(refused, CallError::Transient(_)), "{refused:?}");
+        let silent = closed.open();
+        let address = silent.local_addr().expect("address");
+        let late = fetch(address, None, Duration::from_millis(50)).expect_err("silence");
+        assert!(matches!(late, CallError::Transient(_)), "{late:?}");
+    }
+
+    #[test]
+    fn a_slow_connection_and_a_slow_reply_share_one_deadline() {
+        let timeout = Duration::from_millis(1500);
+        let accepted_after = Duration::from_millis(500);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let address = listener.local_addr().expect("address");
+        let _first = TcpStream::connect(address).expect("a full backlog");
+        let begun = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(accepted_after);
+                listener.accept().expect("the first visitor")
+            });
+            fetch(address, None, timeout).expect_err("silence")
+        });
+        let waited = begun.elapsed();
+        assert!(matches!(error, CallError::Transient(_)), "{error:?}");
+        assert!(waited < timeout + accepted_after, "{waited:?}");
+    }
+
+    #[test]
+    fn a_call_with_a_token_sends_it_once_and_never_quotes_the_reply() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let path = root.path().join("token");
+        let secret = "s3cret/+\"\\-0123456789";
+        write_token(&path, format!("{secret}\n"), 0o600);
+        let token = BearerToken::load(&path).expect("valid token");
+        let echo = json!({"error": secret, secret: [secret]});
+        for (status, reply, answer) in [
+            (401, echo.clone(), "answered 401"),
+            (503, json!(secret), "answered 503"),
+            (200, echo, "answered unexpected JSON"),
+            (200, json!(secret), "answered unexpected JSON"),
+        ] {
+            let (address, server) = serve_replies(vec![(status, reply)]);
+            let error = fetch(address, Some(&token), PATIENCE).expect_err("a failure");
+            let problem = String::from(error);
+            assert_eq!(problem, format!("GET /turns at {address} {answer}"));
+            let requests = server.join().expect("server");
+            assert_eq!(requests[0].bearer_token(), Some(secret));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::journal::{Journal, JournalStore};
 use super::turns::{ActiveTurnProbe, TurnSnapshot};
 use crate::host::clock::Clock;
 use crate::host::config::HostConfig;
+use crate::host::http::CallError;
 use crate::host::values::Slug;
 use crate::hypervisor::testing::Sandbox;
 use crate::hypervisor::{
@@ -39,11 +40,16 @@ pub enum Fault {
     EngineMemoryFails,
     EngineOmitsItsProfile,
     FenceCloseFails,
+    FenceCloseIsRefused,
     FenceOpenFails,
+    FenceCredentialsFail,
+    VmDiesWhileBooting,
     FenceAcknowledgesAnother,
     FenceIsAbsent,
     TurnProbeFails,
+    TurnProbeIsRefused,
     TurnProbeIsDisabled,
+    TurnCredentialsFail,
     TurnsPredateTheFence,
     TurnsComeFromAnotherGeneration,
 }
@@ -57,6 +63,8 @@ pub struct Facts {
     pub fence_generation: u64,
     pub active_turns: usize,
     pub idle_after: Option<Duration>,
+    pub guest_ready_at: Duration,
+    pub open_windows: Vec<Duration>,
     pub faults: BTreeSet<Fault>,
     pub calls: Vec<String>,
     pub violations: Vec<String>,
@@ -90,6 +98,8 @@ impl World {
                 fence_generation: 0,
                 active_turns: 0,
                 idle_after: None,
+                guest_ready_at: Duration::ZERO,
+                open_windows: Vec::new(),
                 faults: BTreeSet::new(),
                 calls: Vec::new(),
                 violations: Vec::new(),
@@ -361,10 +371,13 @@ impl InferenceEngine for World {
 }
 
 impl ActiveTurnProbe for World {
-    fn snapshot(&self) -> Result<TurnSnapshot, String> {
+    fn snapshot(&self) -> Result<TurnSnapshot, CallError> {
         self.observe();
         if self.has(Fault::TurnProbeFails) {
-            return Err("the turn probe is down".to_owned());
+            return Err(CallError::Transient("the turn probe is down".to_owned()));
+        }
+        if self.has(Fault::TurnProbeIsRefused) {
+            return Err(CallError::Permanent("the turn token is wrong".to_owned()));
         }
         let mut observed_at_unix_ms = self.clock.unix_ms();
         if self.has(Fault::TurnsPredateTheFence) {
@@ -395,13 +408,23 @@ impl ActiveTurnProbe for World {
         self.has(Fault::TurnProbeIsDisabled)
             .then_some("the turn probe is disabled")
     }
+
+    fn check_credentials(&self) -> Result<(), String> {
+        if self.has(Fault::TurnCredentialsFail) {
+            return Err("the turn token is missing".to_owned());
+        }
+        Ok(())
+    }
 }
 
 impl AdmissionFence for World {
-    fn close(&self, generation: u64) -> Result<FenceAck, String> {
+    fn close(&self, generation: u64) -> Result<FenceAck, CallError> {
         self.act("fence close");
         if self.has(Fault::FenceCloseFails) {
-            return Err("the fence is down".to_owned());
+            return Err(CallError::Transient("the fence is down".to_owned()));
+        }
+        if self.has(Fault::FenceCloseIsRefused) {
+            return Err(CallError::Permanent("the fence token is wrong".to_owned()));
         }
         self.require(
             |facts| generation >= facts.fence_generation,
@@ -420,8 +443,9 @@ impl AdmissionFence for World {
         })
     }
 
-    fn open(&self, generation: u64) -> Result<(), String> {
+    fn open(&self, generation: u64, within: Duration) -> Result<(), CallError> {
         self.act("fence open");
+        self.facts().open_windows.push(within);
         self.require(
             |facts| facts.vm == VmState::Running && facts.memory == 0,
             "admission opened without a sole running VM",
@@ -431,7 +455,14 @@ impl AdmissionFence for World {
             "the fence reopened with an old generation",
         );
         if self.has(Fault::FenceOpenFails) {
-            return Err("the fence is stuck".to_owned());
+            return Err(CallError::Permanent("the fence is stuck".to_owned()));
+        }
+        if self.has(Fault::VmDiesWhileBooting) {
+            self.facts().vm = VmState::Stopped;
+            return Err(CallError::Transient("the guest is gone".to_owned()));
+        }
+        if self.clock.now() < self.facts().guest_ready_at {
+            return Err(CallError::Transient("the guest is booting".to_owned()));
         }
         let mut facts = self.facts();
         facts.is_admitting = true;
@@ -442,5 +473,12 @@ impl AdmissionFence for World {
     fn unavailable(&self) -> Option<&'static str> {
         self.has(Fault::FenceIsAbsent)
             .then_some("there is no admission fence")
+    }
+
+    fn check_credentials(&self) -> Result<(), String> {
+        if self.has(Fault::FenceCredentialsFail) {
+            return Err("the fence token is missing".to_owned());
+        }
+        Ok(())
     }
 }

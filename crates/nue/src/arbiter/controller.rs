@@ -5,6 +5,7 @@ use super::journal::{ArbiterState, Journal, JournalStore, Phase, TransitionRecor
 use super::turns::ActiveTurnProbe;
 use crate::host::clock::{Clock, wait_for};
 use crate::host::config::HostConfig;
+use crate::host::http::CallError;
 use crate::host::state::{FileLock, StateDirectory};
 use crate::host::values::Slug;
 use crate::hypervisor::{HypervisorDriver, VmHealth, VmState, VmStatus};
@@ -64,6 +65,8 @@ struct Patience {
     vm_stop: Duration,
     engine_start: Duration,
     engine_stop: Duration,
+    guest_ready: Duration,
+    guest_poll: Duration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,8 +78,12 @@ enum DrainGate {
 
 enum DrainEnd {
     Idle,
-    Cancelled,
-    Expired(String),
+    Abandoned(ArbiterError),
+}
+
+enum Obstacle {
+    Passing(String),
+    Lasting(ArbiterError),
 }
 
 enum Owner {
@@ -118,6 +125,8 @@ where
                 vm_stop: Duration::from_secs(timeouts.vm_shutdown_timeout_secs),
                 engine_start: Duration::from_secs(timeouts.inference_start_timeout_secs),
                 engine_stop: Duration::from_secs(timeouts.inference_stop_timeout_secs),
+                guest_ready: Duration::from_secs(timeouts.guest_ready_timeout_secs),
+                guest_poll: Duration::from_millis(timeouts.guest_ready_poll_interval_ms),
             },
             journal: RwLock::new(Journal::parked(now, now)),
             operation: Mutex::new(()),
@@ -237,14 +246,24 @@ where
     pub fn reconcile(&self) -> Result<ArbiterStatus, ArbiterError> {
         self.exclusively(false, || {
             self.load();
-            let journal = self.journal();
-            let recorded_fault = (journal.state == ArbiterState::Faulted)
-                .then(|| journal.last_error.unwrap_or_else(|| "no reason".to_owned()));
-            let fence_problem = self.close_admission()?;
-            if let Some(fault) = recorded_fault {
-                return Err(self.fault(ArbiterError::Faulted(fault)));
+            self.adopt_loaded()
+        })
+    }
+
+    pub fn prepare_switch(&self, target: &Target) -> Result<(), ArbiterError> {
+        self.exclusively(false, || {
+            self.load();
+            let mut journal = self.journal();
+            if journal.state != ArbiterState::Faulted {
+                if *target == Target::Wild {
+                    self.require_fence_credentials()?;
+                } else if let Ok(Owner::Wild { .. }) = self.observe_owner() {
+                    journal.settle(ArbiterState::WildActive, None, None);
+                    self.publish(journal);
+                    return Ok(());
+                }
             }
-            self.adopt(journal.state, fence_problem)
+            self.adopt_loaded().map(drop)
         })
     }
 
@@ -384,6 +403,17 @@ where
         }
     }
 
+    fn adopt_loaded(&self) -> Result<ArbiterStatus, ArbiterError> {
+        let journal = self.journal();
+        let recorded_fault = (journal.state == ArbiterState::Faulted)
+            .then(|| journal.last_error.unwrap_or_else(|| "no reason".to_owned()));
+        let fence_problem = self.close_admission()?;
+        if let Some(fault) = recorded_fault {
+            return Err(self.fault(ArbiterError::Faulted(fault)));
+        }
+        self.adopt(journal.state, fence_problem)
+    }
+
     fn adopt(
         &self,
         recorded: ArbiterState,
@@ -395,7 +425,7 @@ where
         let (state, profile) = match owner {
             Owner::Wild { is_running } => {
                 if is_running {
-                    self.open_admission()?;
+                    self.open_admission(Duration::ZERO)?;
                 }
                 (ArbiterState::WildActive, None)
             }
@@ -424,30 +454,58 @@ where
         if self.fence.unavailable().is_some() {
             return Ok(None);
         }
-        let problem = self.close_fence(generation).err();
+        let problem = self.close_fence(generation).err().map(String::from);
         Ok(problem.map(|problem| format!("the admission fence did not close: {problem}")))
     }
 
-    fn close_fence(&self, generation: u64) -> Result<(), String> {
+    fn close_fence(&self, generation: u64) -> Result<(), CallError> {
         let ack = self.fence.close(generation)?;
         if ack.generation == generation {
             Ok(())
         } else {
-            Err(format!(
+            Err(CallError::Transient(format!(
                 "it acknowledged generation {}, not {generation}",
                 ack.generation
-            ))
+            )))
         }
     }
 
-    fn open_admission(&self) -> Result<(), ArbiterError> {
+    fn open_admission(&self, patience: Duration) -> Result<(), ArbiterError> {
         self.next_generation()
             .and_then(|generation| {
-                self.fence
-                    .open(generation)
+                self.open_fence(generation, patience)
                     .map_err(ArbiterError::AdmissionFenceUnverified)
             })
             .map_err(|problem| self.fault(problem))
+    }
+
+    fn open_fence(&self, generation: u64, patience: Duration) -> Result<(), String> {
+        let deadline = self.clock.now() + patience;
+        let mut last = String::new();
+        let opened = wait_for(
+            self.clock.as_ref(),
+            patience,
+            self.patience.guest_poll,
+            || {
+                let left = if patience.is_zero() {
+                    Duration::MAX
+                } else {
+                    deadline.saturating_sub(self.clock.now())
+                };
+                if left.is_zero() {
+                    return None;
+                }
+                match self.fence.open(generation, left) {
+                    Ok(()) => return Some(Ok(())),
+                    Err(CallError::Permanent(problem)) => return Some(Err(problem)),
+                    Err(CallError::Transient(problem)) => last = problem,
+                }
+                let vm = self.vm_status();
+                (vm.state == VmState::Stopped)
+                    .then(|| Err(format!("{last}; the VM is stopped ({})", vm.detail)))
+            },
+        );
+        opened.unwrap_or_else(|| Err(format!("{last}; gave up after {}s", patience.as_secs())))
     }
 
     fn next_generation(&self) -> Result<u64, ArbiterError> {
@@ -498,17 +556,9 @@ where
         profile: Option<Slug>,
         last_error: Option<String>,
     ) -> Result<(), ArbiterError> {
-        self.update(|journal| {
-            journal.state = state;
-            journal.profile = profile;
-            if state != ArbiterState::InferenceActive {
-                journal.known_profiles.clear();
-            }
-            journal.active_operation = None;
-            journal.last_error = last_error;
-        })
-        .map(drop)
-        .map_err(|problem| self.fault(problem))
+        self.update(|journal| journal.settle(state, profile, last_error))
+            .map(drop)
+            .map_err(|problem| self.fault(problem))
     }
 
     fn activate_inference(&self, profile: &Slug, hard_stop: bool) -> Result<(), ArbiterError> {
@@ -547,6 +597,7 @@ where
                 .require()
                 .map_err(ArbiterError::Hypervisor)?;
         }
+        self.require_fence_credentials()?;
         let target = ArbiterState::WildActive;
         if self.engine_view().is_released() {
             self.begin(target, None, hard_stop, Phase::StartingTarget)?;
@@ -556,7 +607,7 @@ where
         }
         self.place_vm(vm)?;
         self.advance(Phase::FenceOpening)?;
-        self.open_admission()?;
+        self.open_admission(self.patience.guest_ready)?;
         self.finish(target, None, None)
     }
 
@@ -583,6 +634,12 @@ where
         self.finish(target, None, None)
     }
 
+    fn require_fence_credentials(&self) -> Result<(), ArbiterError> {
+        self.fence
+            .check_credentials()
+            .map_err(ArbiterError::AdmissionFenceUnverified)
+    }
+
     fn require_drainable(&self, hard_stop: bool) -> Result<(), ArbiterError> {
         if hard_stop {
             return Ok(());
@@ -590,10 +647,13 @@ where
         if let Some(reason) = self.fence.unavailable() {
             return Err(ArbiterError::AdmissionFenceUnverified(reason.to_owned()));
         }
-        match self.turns.unavailable() {
-            Some(reason) => Err(ArbiterError::TurnsUnverified(reason.to_owned())),
-            None => Ok(()),
+        self.require_fence_credentials()?;
+        if let Some(reason) = self.turns.unavailable() {
+            return Err(ArbiterError::TurnsUnverified(reason.to_owned()));
         }
+        self.turns
+            .check_credentials()
+            .map_err(ArbiterError::TurnsUnverified)
     }
 
     fn vacate_vm(&self, hard_stop: bool) -> Result<(), ArbiterError> {
@@ -603,12 +663,8 @@ where
             self.set_drain_gate(DrainGate::Open);
             let end = self.drain();
             self.set_drain_gate(DrainGate::Closed);
-            match end? {
-                DrainEnd::Idle => {}
-                DrainEnd::Cancelled => return Err(self.keep_vm(ArbiterError::DrainCancelled)),
-                DrainEnd::Expired(reason) => {
-                    return Err(self.keep_vm(ArbiterError::DrainTimeout(reason)));
-                }
+            if let DrainEnd::Abandoned(cause) = end? {
+                return Err(self.keep_vm(cause));
             }
         }
         self.advance(Phase::StoppingSource)?;
@@ -641,23 +697,32 @@ where
                 if *self.drain.lock().unwrap_or_else(PoisonError::into_inner)
                     == DrainGate::Cancelled
                 {
-                    return Some(Ok(DrainEnd::Cancelled));
+                    return Some(Ok(DrainEnd::Abandoned(ArbiterError::DrainCancelled)));
                 }
-                match self.drain_obstacle(generation, &mut closed_at) {
+                let obstacle = match self.drain_obstacle(generation, &mut closed_at) {
                     Err(problem) => return Some(Err(problem)),
                     Ok(None) => return Some(Ok(self.commit_drain())),
-                    Ok(Some(obstacle)) => last = obstacle,
+                    Ok(Some(obstacle)) => obstacle,
+                };
+                if self.vm_status().state == VmState::Stopped {
+                    return Some(Ok(self.commit_drain()));
                 }
-                (self.vm_status().state == VmState::Stopped).then(|| Ok(self.commit_drain()))
+                match obstacle {
+                    Obstacle::Passing(reason) => {
+                        last = reason;
+                        None
+                    }
+                    Obstacle::Lasting(cause) => Some(Ok(DrainEnd::Abandoned(cause))),
+                }
             },
         );
-        end.unwrap_or(Ok(DrainEnd::Expired(last)))
+        end.unwrap_or(Ok(DrainEnd::Abandoned(ArbiterError::DrainTimeout(last))))
     }
 
     fn commit_drain(&self) -> DrainEnd {
         let mut gate = self.drain.lock().unwrap_or_else(PoisonError::into_inner);
         if *gate == DrainGate::Cancelled {
-            DrainEnd::Cancelled
+            DrainEnd::Abandoned(ArbiterError::DrainCancelled)
         } else {
             *gate = DrainGate::Closed;
             DrainEnd::Idle
@@ -668,14 +733,20 @@ where
         &self,
         generation: u64,
         fence_closed_at: &mut Option<u64>,
-    ) -> Result<Option<String>, ArbiterError> {
+    ) -> Result<Option<Obstacle>, ArbiterError> {
         let closed_at = match *fence_closed_at {
             Some(closed_at) => closed_at,
             None => {
-                if let Err(problem) = self.close_fence(generation) {
-                    return Ok(Some(format!(
-                        "the admission fence did not close: {problem}"
-                    )));
+                match self.close_fence(generation) {
+                    Ok(()) => {}
+                    Err(CallError::Transient(problem)) => {
+                        let reason = format!("the admission fence did not close: {problem}");
+                        return Ok(Some(Obstacle::Passing(reason)));
+                    }
+                    Err(CallError::Permanent(problem)) => {
+                        let cause = ArbiterError::AdmissionFenceUnverified(problem);
+                        return Ok(Some(Obstacle::Lasting(cause)));
+                    }
                 }
                 let now = self.clock.unix_ms();
                 *fence_closed_at = Some(now);
@@ -684,16 +755,23 @@ where
             }
         };
         Ok(match self.turns.snapshot() {
-            Err(problem) => Some(format!("active turns are unverified: {problem}")),
+            Err(CallError::Transient(problem)) => Some(Obstacle::Passing(format!(
+                "active turns are unverified: {problem}"
+            ))),
+            Err(CallError::Permanent(problem)) => {
+                Some(Obstacle::Lasting(ArbiterError::TurnsUnverified(problem)))
+            }
             Ok(snapshot)
                 if snapshot.observed_at_unix_ms < closed_at
                     || snapshot.generation.is_some_and(|seen| seen < generation) =>
             {
-                Some("the turn snapshot predates the closed fence".to_owned())
+                let reason = "the turn snapshot predates the closed fence".to_owned();
+                Some(Obstacle::Passing(reason))
             }
-            Ok(snapshot) if snapshot.active_turns > 0 => {
-                Some(format!("{} active turns remain", snapshot.active_turns))
-            }
+            Ok(snapshot) if snapshot.active_turns > 0 => Some(Obstacle::Passing(format!(
+                "{} active turns remain",
+                snapshot.active_turns
+            ))),
             Ok(_) => None,
         })
     }
@@ -703,7 +781,7 @@ where
             Ok(health) if health.healthy && health.state == VmState::Running => {
                 let reopened = self
                     .advance(Phase::FenceOpening)
-                    .and_then(|()| self.open_admission())
+                    .and_then(|()| self.open_admission(Duration::ZERO))
                     .and_then(|()| {
                         self.update(|journal| {
                             journal.state = ArbiterState::WildActive;
@@ -864,6 +942,7 @@ mod tests {
     use crate::host::state::FileLock;
     use crate::hypervisor::VmState;
     use std::collections::BTreeSet;
+    use std::fmt::Debug;
     use std::fs;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -952,7 +1031,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_fails(result: Result<ArbiterStatus, ArbiterError>, code: &str, reason: &str) {
+    fn assert_fails<T: Debug>(result: Result<T, ArbiterError>, code: &str, reason: &str) {
         let error = result.expect_err(reason);
         assert_eq!(error.code(), code, "{error}");
         assert!(error.to_string().contains(reason), "{error}");
@@ -1283,6 +1362,47 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_that_can_never_be_verified_ends_at_once() {
+        for (fault, code, reason) in [
+            (
+                Fault::FenceCloseIsRefused,
+                "admission_fence_unverified",
+                "the fence token is wrong",
+            ),
+            (
+                Fault::TurnProbeIsRefused,
+                "turns_unverified",
+                "the turn token is wrong",
+            ),
+        ] {
+            for target in [INFERENCE, Target::Parked] {
+                let scene = Scene::wild();
+                scene.world.break_with(fault);
+                let generation = scene.arbiter.status().generation;
+                assert_fails(scene.switch(target.clone()), code, reason);
+                assert_eq!(scene.clock.now(), Duration::ZERO);
+                assert_eq!(scene.world.take_calls(), ["fence close", "fence open"]);
+                scene.assert_settled(ArbiterState::WildActive);
+                let status = scene.arbiter.status();
+                assert!(status.accepting_turns);
+                assert!(status.last_error.expect("error").contains(reason));
+                assert_eq!(status.generation, generation + 2);
+                assert!(scene.world.facts().is_admitting);
+
+                scene.world.break_with(Fault::FenceOpenFails);
+                assert_fails(scene.switch(target), "faulted", "the fence is stuck");
+                assert_eq!(scene.clock.now(), Duration::ZERO);
+                scene.assert_faulted("the fence is stuck");
+            }
+            let scene = Scene::wild();
+            scene.world.break_with(fault);
+            scene.world.facts().vm = VmState::Stopped;
+            scene.switch(INFERENCE).expect("nothing is left to drain");
+            scene.assert_settled(ArbiterState::InferenceActive);
+        }
+    }
+
+    #[test]
     fn an_unverifiable_drain_is_refused_before_anything_changes() {
         for (fault, code) in [
             (Fault::TurnProbeIsDisabled, "turns_unverified"),
@@ -1405,8 +1525,197 @@ mod tests {
         let scene = Scene::inference();
         scene.world.break_with(Fault::FenceOpenFails);
         assert_fails(scene.switch(Target::Wild), "faulted", "the fence is stuck");
+        assert_eq!(scene.clock.now(), Duration::ZERO);
         scene.assert_faulted("the fence is stuck");
         assert!(!scene.world.facts().is_admitting);
+    }
+
+    #[test]
+    fn a_started_vm_gets_time_to_open_admission() {
+        let ready_at = Duration::from_secs(30);
+        let scene = Scene::inference();
+        scene.world.facts().guest_ready_at = ready_at;
+        let generation = scene.arbiter.status().generation;
+        let status = scene.switch(Target::Wild).expect("the guest came up");
+        assert!(status.accepting_turns);
+        assert_eq!(status.generation, generation + 2);
+        assert_eq!(scene.clock.now(), ready_at);
+        let calls = scene.world.take_calls();
+        let opened = calls.iter().filter(|call| *call == "fence open").count();
+        assert_eq!(opened, 61);
+        scene.assert_settled(ArbiterState::WildActive);
+    }
+
+    #[test]
+    fn a_guest_that_never_opens_admission_faults_after_its_window() {
+        let scene = Scene::inference();
+        scene.world.facts().guest_ready_at = Duration::MAX;
+        let reason = "the guest is booting; gave up after 120s";
+        assert_fails(scene.switch(Target::Wild), "faulted", reason);
+        let window = Duration::from_secs(120);
+        assert_eq!(scene.clock.now(), window);
+        let left: Vec<_> = (0..240)
+            .map(|poll| window - poll * Duration::from_millis(500))
+            .collect();
+        assert_eq!(std::mem::take(&mut scene.world.facts().open_windows), left);
+        scene.assert_faulted(reason);
+        assert!(!scene.world.facts().is_admitting);
+        assert_eq!(scene.world.facts().vm, VmState::Running);
+
+        assert_fails(scene.arbiter.recover(), "faulted", "gave up after 0s");
+        assert_eq!(scene.clock.now(), window);
+        assert_eq!(scene.world.facts().open_windows, [Duration::MAX]);
+        scene.world.facts().guest_ready_at = Duration::ZERO;
+        scene.arbiter.recover().expect("the guest came up");
+        scene.assert_settled(ArbiterState::WildActive);
+    }
+
+    #[test]
+    fn a_vm_that_dies_while_booting_ends_the_wait() {
+        let scene = Scene::inference();
+        scene.world.break_with(Fault::VmDiesWhileBooting);
+        let reason = "the guest is gone; the VM is stopped (a fake VM)";
+        assert_fails(scene.switch(Target::Wild), "faulted", reason);
+        assert_eq!(scene.clock.now(), Duration::ZERO);
+        scene.assert_faulted(reason);
+        let status = scene.arbiter.recover().expect("nothing runs");
+        assert_eq!(status.state, ArbiterState::Parked);
+    }
+
+    #[test]
+    fn a_crash_while_the_guest_boots_is_an_interrupted_opening() {
+        let mut scene = Scene::parked();
+        scene.world.facts().guest_ready_at = Duration::from_secs(60);
+        scene.world.facts().calls_before_crash = Some(40);
+        let crash = catch_unwind(AssertUnwindSafe(|| scene.switch(Target::Wild).is_ok()));
+        assert!(crash.is_err(), "the switch ended before the crash");
+        assert!(scene.clock.now() > Duration::ZERO, "nothing was awaited");
+        scene.restart();
+        let reason = "interrupted in phase fence_opening";
+        assert_fails(scene.arbiter.reconcile(), "faulted", reason);
+        scene.assert_faulted(reason);
+        assert!(!scene.world.facts().is_admitting);
+        scene.clock.sleep(Duration::from_secs(60));
+        scene.arbiter.recover().expect("the guest came up");
+        scene.assert_settled(ArbiterState::WildActive);
+    }
+
+    #[test]
+    fn a_vm_that_already_ran_is_not_awaited() {
+        let scene = Scene::new(VmState::Running, EngineState::Stopped);
+        scene.world.facts().guest_ready_at = Duration::MAX;
+        assert_fails(scene.arbiter.reconcile(), "faulted", "is booting");
+        assert_eq!(scene.clock.now(), Duration::ZERO);
+
+        let scene = Scene::wild();
+        scene.world.facts().active_turns = 1;
+        scene.world.facts().guest_ready_at = Duration::MAX;
+        assert_fails(scene.switch(INFERENCE), "faulted", "is booting");
+        assert_eq!(scene.clock.now(), Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn unusable_credentials_are_refused_before_anything_changes() {
+        let fence = (Fault::FenceCredentialsFail, "admission_fence_unverified");
+        let turns = (Fault::TurnCredentialsFail, "turns_unverified");
+        for (scene, target, (fault, code)) in [
+            (Scene::inference(), Target::Wild, fence),
+            (Scene::parked(), Target::Wild, fence),
+            (Scene::wild(), INFERENCE, fence),
+            (Scene::wild(), Target::Parked, fence),
+            (Scene::wild(), INFERENCE, turns),
+        ] {
+            scene.world.break_with(fault);
+            let before = scene.world.journal();
+            assert_fails(scene.switch(target.clone()), code, "token is missing");
+            assert_eq!(scene.world.take_calls(), Vec::<String>::new());
+            assert_eq!(scene.world.journal(), before);
+            assert_eq!(scene.clock.now(), Duration::ZERO);
+            scene.world.repair();
+            scene.switch(target).expect("a repaired token");
+        }
+        let scene = Scene::wild();
+        scene.world.break_with(Fault::FenceCredentialsFail);
+        scene
+            .arbiter
+            .switch(INFERENCE, true)
+            .expect("a hard stop needs no token");
+        scene.assert_settled(ArbiterState::InferenceActive);
+    }
+
+    #[test]
+    fn a_switch_away_from_a_running_vm_is_prepared_without_its_fence() {
+        for vm in [VmState::Running, VmState::Paused] {
+            for target in [INFERENCE, Target::Parked] {
+                let mut scene = Scene::inference();
+                let before = scene.world.journal();
+                let mut facts = scene.world.facts();
+                facts.vm = vm;
+                facts.engine = EngineState::Stopped;
+                facts.memory = 0;
+                facts.profile = None;
+                facts.faults.insert(Fault::FenceCredentialsFail);
+                facts.faults.insert(Fault::FenceCloseIsRefused);
+                facts.faults.insert(Fault::FenceOpenFails);
+                drop(facts);
+                scene.restart();
+                scene.arbiter.prepare_switch(&target).expect("one owner");
+                assert_fails(
+                    scene.switch(target.clone()),
+                    "admission_fence_unverified",
+                    "token is missing",
+                );
+                assert_eq!(scene.world.take_calls(), Vec::<String>::new());
+                assert_eq!(scene.world.journal(), before);
+
+                scene.restart();
+                scene.arbiter.prepare_switch(&target).expect("one owner");
+                let status = scene.arbiter.switch(target, true).expect("forced");
+                assert_eq!(status.generation, before.generation + 1);
+                assert_eq!(status.last_error, None);
+                let calls = scene.world.take_calls();
+                assert_eq!(calls[..2], ["fence close", "vm stop --force"]);
+                scene.assert_settled(status.state);
+            }
+        }
+    }
+
+    #[test]
+    fn preparing_a_switch_still_adopts_the_host_and_refuses_a_conflict() {
+        let scene = Scene::new(VmState::Running, EngineState::Stopped);
+        scene.world.break_with(Fault::FenceCredentialsFail);
+        assert_fails(
+            scene.arbiter.prepare_switch(&Target::Wild),
+            "admission_fence_unverified",
+            "token is missing",
+        );
+        assert_eq!(scene.world.take_calls(), Vec::<String>::new());
+        scene.world.repair();
+        scene.arbiter.prepare_switch(&Target::Wild).expect("open");
+        assert_eq!(scene.world.take_calls(), ["fence close", "fence open"]);
+        scene.assert_settled(ArbiterState::WildActive);
+
+        for target in [Target::Wild, INFERENCE, Target::Parked] {
+            let mut scene = Scene::wild();
+            scene.world.facts().vm = VmState::Stopped;
+            scene.restart();
+            scene.arbiter.prepare_switch(&target).expect("no owner");
+            scene.assert_settled(ArbiterState::Parked);
+
+            let scene = Scene::new(VmState::Running, EngineState::Running);
+            let reason = "no clear single owner";
+            assert_fails(scene.arbiter.prepare_switch(&target), "faulted", reason);
+            scene.assert_faulted(reason);
+
+            let mut scene = Scene::wild();
+            scene.world.facts().calls_before_crash = Some(6);
+            let crash = catch_unwind(AssertUnwindSafe(|| scene.switch(INFERENCE).is_ok()));
+            assert!(crash.is_err(), "the switch ended before the crash");
+            scene.restart();
+            let reason = "interrupted in phase";
+            assert_fails(scene.arbiter.prepare_switch(&target), "faulted", reason);
+            scene.assert_faulted(reason);
+        }
     }
 
     #[test]

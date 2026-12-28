@@ -458,6 +458,12 @@ fn check_turns(rules: &mut Rules, turns: &Turns) {
         "when mode is \"http\"",
     );
     rules.present(
+        "turns.auth_token_file",
+        turns.auth_token_file.as_ref(),
+        turns.mode == TurnsMode::Http && turns.auth_token_file.is_some(),
+        "when mode is \"http\"",
+    );
+    rules.present(
         "turns.command",
         turns.command.as_ref(),
         turns.mode == TurnsMode::Command,
@@ -474,6 +480,12 @@ fn check_admission(rules: &mut Rules, admission: &Admission) {
         let needed = admission.mode == AdmissionMode::Http;
         rules.present(field, url.as_ref(), needed, "when mode is \"http\"");
     }
+    rules.present(
+        "admission.auth_token_file",
+        admission.auth_token_file.as_ref(),
+        admission.mode == AdmissionMode::Http && admission.auth_token_file.is_some(),
+        "when mode is \"http\"",
+    );
     for (field, command) in [
         ("admission.close_cmd", &admission.close_cmd),
         ("admission.open_cmd", &admission.open_cmd),
@@ -509,20 +521,34 @@ fn check_timeouts(rules: &mut Rules, timeouts: &Timeouts) {
             timeouts.inference_start_timeout_secs,
         ),
         ("health_timeout_secs", timeouts.health_timeout_secs),
+        (
+            "guest_ready_timeout_secs",
+            timeouts.guest_ready_timeout_secs,
+        ),
     ] {
         rules.within(&format!("timeouts.{field}"), seconds, 1, MAX_SECONDS);
     }
-    rules.within(
-        "timeouts.drain_poll_interval_ms",
-        timeouts.drain_poll_interval_ms,
-        1,
-        MAX_POLL_INTERVAL_MS,
-    );
+    for (field, millis) in [
+        ("drain_poll_interval_ms", timeouts.drain_poll_interval_ms),
+        (
+            "guest_ready_poll_interval_ms",
+            timeouts.guest_ready_poll_interval_ms,
+        ),
+    ] {
+        rules.within(
+            &format!("timeouts.{field}"),
+            millis,
+            1,
+            MAX_POLL_INTERVAL_MS,
+        );
+    }
 }
 
 fn check_distinct_paths(rules: &mut Rules, config: &HostConfig) {
     let hypervisor = &config.hypervisor;
     let macos = hypervisor.macos.as_ref();
+    let admission_token = config.admission.auth_token_file.as_ref();
+    let turns_token = config.turns.auth_token_file.as_ref();
     let mut owners: Vec<(&str, PathBuf)> = RESERVED_NAMES
         .iter()
         .map(|name| ("a nue state file", config.host.state_dir.join(name)))
@@ -561,6 +587,11 @@ fn check_distinct_paths(rules: &mut Rules, config: &HostConfig) {
         (
             "arbiter.auth_token_file",
             config.arbiter.auth_token_file.as_ref(),
+        ),
+        ("admission.auth_token_file", admission_token),
+        (
+            "turns.auth_token_file",
+            turns_token.filter(|token| admission_token != Some(token)),
         ),
     ] {
         let Some(path) = path else { continue };
@@ -603,6 +634,7 @@ mod tests {
     use super::super::config::{HostConfig, HypervisorKind, NetworkMode};
     use super::fixtures::{DARWIN, LINUX, darwin, linux, replaced};
     use crate::network::cidr::Cidr;
+    use std::time::Duration;
 
     #[track_caller]
     fn assert_rejected(valid: &str, from: &str, to: &str, field: &str) {
@@ -634,6 +666,8 @@ mod tests {
             .replace("table_or_anchor = \"nue_wild_boundary\"\n", "")
             .replace("ipv6_mode = \"drop\"\n", "")
             .replace("max_stale_secs = 10\n", "")
+            .replace("guest_ready_timeout_secs = 120\n", "")
+            .replace("guest_ready_poll_interval_ms = 500\n", "")
             .replace("require_admission_fence = true\n", "");
         let mut config = HostConfig::parse(&minimal).expect("defaults");
         assert_eq!(config.firewall.boundary_name(), "nue_wild_boundary");
@@ -945,8 +979,70 @@ mod tests {
                 "health_timeout_secs = 99999999999",
                 "timeouts.health_timeout_secs",
             ),
+            (
+                "guest_ready_timeout_secs = 120",
+                "guest_ready_timeout_secs = 0",
+                "timeouts.guest_ready_timeout_secs",
+            ),
+            (
+                "guest_ready_poll_interval_ms = 500",
+                "guest_ready_poll_interval_ms = 60001",
+                "timeouts.guest_ready_poll_interval_ms",
+            ),
         ] {
             assert_rejected(LINUX, from, to, field);
+        }
+    }
+
+    #[test]
+    fn a_client_outlasts_a_guest_that_boots_slowly() {
+        let mut timeouts = linux().timeouts;
+        let before = timeouts.longest_transition();
+        timeouts.guest_ready_timeout_secs += 900;
+        let extended = timeouts.longest_transition();
+        assert_eq!(extended - before, Duration::from_secs(900));
+    }
+
+    #[test]
+    fn guest_tokens_belong_to_http_and_never_control_the_arbiter() {
+        let turns = "url = \"http://127.0.0.1:7979/v1/turns\"";
+        let admission = "open_url = \"http://127.0.0.1:7979/v1/admission/open\"";
+        let with_token = |line: &str, path: &str| format!("{line}\nauth_token_file = \"{path}\"");
+        let guest = "/run/nue/guest.token";
+        let shared = replaced(
+            &replaced(LINUX, turns, &with_token(turns, guest)),
+            admission,
+            &with_token(admission, guest),
+        );
+        let config = HostConfig::parse(&shared).expect("one token for both");
+        assert_eq!(
+            config.turns.auth_token_file,
+            config.admission.auth_token_file
+        );
+        let rendered = config.to_toml_string().expect("rendered");
+        assert_eq!(rendered.matches(guest).count(), 2, "{rendered}");
+        assert_eq!(HostConfig::parse(&rendered), Ok(config));
+        for line in [turns, admission] {
+            for (path, reason) in [
+                ("run/guest.token", "absolute path"),
+                ("/run/../guest.token", "absolute path"),
+                ("/var/lib/nue/arbiter.token", "same path"),
+                ("/var/lib/nue/journal.json", "a nue state file"),
+            ] {
+                assert_rejected(LINUX, line, &with_token(line, path), reason);
+            }
+        }
+        for (line, field) in [
+            (
+                "command = [\"/usr/local/libexec/nue-turns\"]",
+                "turns.auth_token_file is only allowed",
+            ),
+            (
+                "open_cmd = [\"/usr/local/libexec/nue-admission\", \"open\"]",
+                "admission.auth_token_file is only allowed",
+            ),
+        ] {
+            assert_rejected(DARWIN, line, &with_token(line, guest), field);
         }
     }
 

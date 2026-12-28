@@ -3,12 +3,15 @@ mod support;
 use serde_json::{Value as Json, json};
 use std::env;
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use support::{
     PATIENCE, assert_exit, command, document, finish, repository_file, run, text, write_program,
 };
@@ -146,6 +149,40 @@ impl Host {
         }
         host.configure(&config);
         host
+    }
+
+    fn serve_guest(&self) -> (PathBuf, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let token = self.path("guest.token");
+        let root = self.root.path().display();
+        let secured = |lines: &str| format!("{lines}\nauth_token_file = \"{}\"", token.display());
+        let mut config = self.config();
+        for (from, to) in [
+            (
+                format!("mode = \"command\"\ncommand = [\"{root}/turns-probe\"]"),
+                secured(&format!(
+                    "mode = \"http\"\nurl = \"http://{address}/turns\""
+                )),
+            ),
+            (
+                format!(
+                    "mode = \"command\"\nclose_cmd = [\"{root}/fence\", \"close\"]\nopen_cmd = [\"{root}/fence\", \"open\"]"
+                ),
+                secured(&format!(
+                    "mode = \"http\"\nclose_url = \"http://{address}/close\"\nopen_url = \"http://{address}/open\""
+                )),
+            ),
+            (
+                "guest_ready_poll_interval_ms = 500".to_owned(),
+                "guest_ready_poll_interval_ms = 10".to_owned(),
+            ),
+        ] {
+            assert!(config.contains(&from), "{from}");
+            config = config.replace(&from, &to);
+        }
+        self.configure(&config);
+        (token, booting_guest(listener, TOKEN))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -768,4 +805,135 @@ fn a_loopback_port_needs_a_private_token_file() {
     daemon.assert_ends();
     let log = fs::read_to_string(host.path("daemon.log")).expect("log");
     assert!(!log.contains(TOKEN));
+}
+
+fn booting_guest(listener: TcpListener, token: &'static str) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut openings = 0;
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.expect("connection"));
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).expect("header");
+                match line.trim_end() {
+                    "" => break,
+                    line => lines.push(line.to_owned()),
+                }
+            }
+            let header = |name: &str| lines.iter().find_map(|line| line.strip_prefix(name));
+            let length = header("Content-Length: ").map_or(0, |text| text.parse().expect("length"));
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).expect("body");
+            let is_known = header("Authorization: Bearer ") == Some(token);
+            openings += usize::from(is_known && lines[0].contains("/open "));
+            let (status, reply) = match (is_known, openings) {
+                (false, _) => (401, json!({"error": lines}).to_string()),
+                (true, 1) => continue,
+                (true, 2) => (503, json!({"error": "starting"}).to_string()),
+                (true, _) if length > 0 => (200, text(&body)),
+                _ => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    let now = now.expect("a clock after 1970").as_millis();
+                    let turns = format!("{{\"active_turns\": 0, \"observed_at_unix_ms\": {now}}}");
+                    (200, turns)
+                }
+            };
+            let head = format!("HTTP/1.1 {status} \r\nContent-Length: {}", reply.len());
+            let answered = write!(stream.get_mut(), "{head}\r\n\r\n{reply}");
+            answered.expect("answer");
+            if sender.send(format!("{} {status}", lines[0])).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+#[test]
+fn a_guest_with_a_token_is_awaited_and_drained_over_http() {
+    let host = Host::new();
+    let (token, guest) = host.serve_guest();
+    let wild = ["--mode", "wild"];
+    host.assert_refused(&["arbiter", "switch"], &wild, "cannot read the token");
+    assert_eq!(host.json(&["vm", "status"], &[])["state"], "stopped");
+
+    let wrong = TOKEN.to_uppercase();
+    fs::write(&token, &wrong).expect("token");
+    fs::set_permissions(&token, Permissions::from_mode(0o600)).expect("private token");
+    let begun = Instant::now();
+    let refused = host.nue(&["arbiter", "switch"], &[&wild[..], &["--json"]].concat());
+    assert_exit(&refused, 1);
+    assert!(begun.elapsed() < PATIENCE, "a refusal was retried");
+    let journal = fs::read(host.path("state/journal.json")).expect("journal");
+    for output in [[refused.stdout, refused.stderr].concat(), journal] {
+        let output = text(&output);
+        assert!(output.contains("/open at 127.0.0.1:"), "{output}");
+        assert!(output.contains("answered 401"), "{output}");
+        assert!(!output.contains(&wrong), "{output}");
+    }
+    host.json(&["vm", "stop"], &["--force"]);
+
+    fs::write(&token, format!("{TOKEN}\n")).expect("token");
+    assert_eq!(host.json(&["arbiter", "recover"], &[])["state"], "parked");
+    guest.try_iter().for_each(drop);
+    let status = host.json(&["arbiter", "switch"], &wild);
+    assert_eq!(status["accepting_turns"], true);
+    host.json(&["arbiter", "switch"], &["--mode", "inference"]);
+    let answers: Vec<String> = guest.try_iter().collect();
+    assert_eq!(
+        answers,
+        [
+            "POST /close HTTP/1.1 200",
+            "POST /open HTTP/1.1 503",
+            "POST /open HTTP/1.1 200",
+            "POST /close HTTP/1.1 200",
+            "GET /turns HTTP/1.1 200",
+        ]
+    );
+}
+
+#[test]
+fn without_a_daemon_a_lost_guest_token_refuses_a_drain_but_not_a_hard_stop() {
+    let host = Host::new();
+    let (token, guest) = host.serve_guest();
+    let journal = || fs::read(host.path("state/journal.json")).ok();
+    let switch = ["arbiter", "switch"];
+    for is_started_by_hand in [true, false] {
+        if is_started_by_hand {
+            host.json(&["vm", "start"], &[]);
+        } else {
+            fs::write(&token, TOKEN).expect("token");
+            fs::set_permissions(&token, Permissions::from_mode(0o600)).expect("private token");
+            let wild = host.json(&switch, &["--mode", "wild"]);
+            assert_eq!(wild["accepting_turns"], true);
+            fs::remove_file(&token).expect("a lost token");
+        }
+        let calls = host.calls();
+        let before = journal();
+        assert_eq!(before.is_none(), is_started_by_hand);
+        guest.try_iter().for_each(drop);
+        for mode in ["inference", "parked", "wild"] {
+            host.assert_refused(&switch, &["--mode", mode], "cannot read the token");
+            assert_eq!(journal(), before, "{mode}");
+        }
+        assert_eq!(host.json(&["vm", "status"], &[])["state"], "running");
+        assert_eq!(host.calls(), calls);
+
+        let forced = host.json(&switch, &["--mode", "inference", "--hard-stop"]);
+        assert_eq!(forced["state"], "inference_active");
+        assert_eq!(forced["vm"]["state"], "stopped");
+        assert_eq!(forced["last_error"], Json::Null);
+        if let Some(before) = before {
+            let before: Json = serde_json::from_slice(&before).expect("JSON");
+            let generation = before["generation"].as_u64().expect("generation");
+            assert_eq!(forced["generation"], generation + 1);
+        }
+        assert_eq!(
+            host.calls()[calls.len()..],
+            ["vm stop", "engine start default"]
+        );
+        assert_eq!(guest.try_iter().count(), 0, "the guest was asked");
+    }
 }

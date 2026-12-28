@@ -96,6 +96,21 @@ impl Journal {
         }
     }
 
+    pub fn settle(
+        &mut self,
+        state: ArbiterState,
+        profile: Option<Slug>,
+        last_error: Option<String>,
+    ) {
+        self.state = state;
+        self.profile = profile;
+        if state != ArbiterState::InferenceActive {
+            self.known_profiles.clear();
+        }
+        self.active_operation = None;
+        self.last_error = last_error;
+    }
+
     pub fn tracked_profiles(&self, default: &Slug) -> BTreeSet<Slug> {
         let target = self
             .active_operation
