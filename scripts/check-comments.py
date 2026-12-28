@@ -17,8 +17,39 @@ def is_fixture(rel: pathlib.Path) -> bool:
     return rel.parts[: len(FIXTURE_PARTS)] == FIXTURE_PARTS
 
 
+def shebang_kind(path: pathlib.Path) -> str | None:
+    if path.suffix or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(256)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    line = first.decode("utf-8", errors="ignore").strip()
+    tokens = line[2:].split()
+    if not tokens:
+        return None
+    program = pathlib.Path(tokens[0]).name
+    if program == "env":
+        program = next(
+            (token for token in tokens[1:] if not token.startswith("-")),
+            "",
+        )
+    if program.startswith("python"):
+        return "python"
+    if program in {"sh", "bash", "dash", "zsh"}:
+        return "shell"
+    return None
+
+
 def is_code_file(path: pathlib.Path) -> bool:
-    return path.name in CODE_FILENAMES or path.suffix in CODE_EXTENSIONS
+    return (
+        path.name in CODE_FILENAMES
+        or path.suffix in CODE_EXTENSIONS
+        or shebang_kind(path) is not None
+    )
 
 
 def find_python_comments(text: str) -> list[int]:
@@ -198,13 +229,16 @@ def find_nix_comments(text: str) -> list[int]:
 
 def check_file(path: pathlib.Path) -> list[int]:
     text = path.read_text(encoding="utf-8")
-    if path.suffix == ".py":
+    kind = shebang_kind(path)
+    if path.suffix == ".py" or kind == "python":
         return find_python_comments(text)
     if path.suffix == ".nix":
         return find_nix_comments(text)
     if path.suffix in {".rs", ".swift"}:
         return find_c_style_comments(text)
-    return find_hash_comments(text, allow_shebang=path.suffix == ".sh")
+    return find_hash_comments(
+        text, allow_shebang=path.suffix == ".sh" or kind == "shell"
+    )
 
 
 def iter_repo_files(root: pathlib.Path) -> list[pathlib.Path]:

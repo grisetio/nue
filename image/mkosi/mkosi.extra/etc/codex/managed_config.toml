@@ -1,0 +1,8 @@
+developer_instructions = "Read /etc/nue/AGENTS.md before your first command. It describes this machine: workspaces, background jobs, memory limits, and private screens."
+
+[features]
+shell_snapshot = false
+
+[shell_environment_policy.set]
+BASH_ENV = "/usr/local/lib/nue/agent-shell.sh"
+NUE_AGENT = "codex"

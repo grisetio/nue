@@ -1,0 +1,35 @@
+#!/bin/sh
+set -u
+
+headless=false
+sized=false
+profiled=false
+for argument in "$@"; do
+  case $argument in
+    --headless | --headless=*) headless=true ;;
+    --user-data-dir | --user-data-dir=*) profiled=true ;;
+    --window-* | --start-* | --kiosk*) sized=true ;;
+    --) break ;;
+  esac
+done
+
+screen=${DISPLAY:-}
+screen=${screen%.0}
+
+if [ "$headless" = false ] && [ -n "$screen" ]; then
+  if [ "$sized" = false ]; then
+    set -- --start-maximized "$@"
+  fi
+  space=
+  if [ "$profiled" = false ] && [ -z "${CHROME_USER_DATA_DIR:-}" ]; then
+    case $screen in
+      :10[1-9] | :1[1-3][0-9] | :140) space=$((${screen#:} - 100)) ;;
+    esac
+  fi
+  if [ -n "$space" ] && /usr/local/bin/nue-space list 2>/dev/null | cut -f 1 | grep -Fqx "$space"; then
+    set -- "--user-data-dir=$HOME/.cache/nue/spaces/$space/chrome" \
+      --no-first-run --no-default-browser-check --password-store=basic "$@"
+  fi
+fi
+
+exec /usr/bin/google-chrome-stable "$@"

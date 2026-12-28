@@ -1,0 +1,135 @@
+#!/usr/bin/python3
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+SYSTEM_DIRENV_CONFIG = "/etc/direnv"
+
+
+class LoadError(Exception):
+    pass
+
+
+def nearest(directory: str, name: str) -> str | None:
+    current = os.path.realpath(directory)
+    while True:
+        if os.path.isfile(os.path.join(current, name)):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+
+def direnv_environment() -> dict[str, str]:
+    return {"DIRENV_CONFIG": SYSTEM_DIRENV_CONFIG, **os.environ}
+
+
+def run_direnv(*arguments: str, cwd: str) -> str:
+    try:
+        done = subprocess.run(
+            ["direnv", *arguments],
+            cwd=cwd,
+            env=direnv_environment(),
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as error:
+        raise LoadError("direnv is not installed") from error
+    if done.returncode != 0:
+        raise LoadError(f"direnv {arguments[0]} failed in {cwd}")
+    return done.stdout
+
+
+def export_json(directory: str) -> dict[str, str | None]:
+    output = run_direnv("export", "json", cwd=directory)
+    return json.loads(output) if output.strip() else {}
+
+
+def flake_cache(flake: str) -> str:
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    digest = hashlib.sha256(os.fsencode(flake)).hexdigest()[:32]
+    return os.path.join(cache, "nue", "env", digest)
+
+
+def flake_envrc(flake: str, cache: str) -> str:
+    return (
+        f"direnv_layout_dir={shlex.quote(os.path.join(cache, 'layout'))}\n"
+        f"cd {shlex.quote(flake)}\n"
+        "use flake\n"
+    )
+
+
+def load_flake(flake: str) -> dict[str, str | None]:
+    cache = flake_cache(flake)
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    envrc = os.path.join(cache, ".envrc")
+    staged = f"{envrc}.{os.getpid()}"
+    with open(staged, "w") as target:
+        target.write(flake_envrc(flake, cache))
+    os.replace(staged, envrc)
+    run_direnv("allow", envrc, cwd=cache)
+    return export_json(cache)
+
+
+def load(directory: str) -> dict[str, str | None]:
+    if not os.path.isdir(directory):
+        raise LoadError(f"{directory} is not a directory")
+    if nearest(directory, ".envrc"):
+        return export_json(directory)
+    flake = nearest(directory, "flake.nix")
+    return load_flake(flake) if flake else {}
+
+
+def as_shell(changes: dict[str, str | None]) -> str:
+    lines = [
+        f"unset {name}" if value is None else f"export {name}={shlex.quote(value)}"
+        for name, value in changes.items()
+    ]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def apply(changes: dict[str, str | None]) -> dict[str, str]:
+    merged = {name: value for name, value in os.environ.items() if name not in changes}
+    merged.update({name: value for name, value in changes.items() if value is not None})
+    return merged
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="nue-env-load",
+        usage="%(prog)s [--shell] [directory] [-- command ...]",
+        description="Load the direnv or flake environment of a workspace once. Prints the changed "
+        "variables as JSON, or runs a command with them.",
+    )
+    parser.add_argument(
+        "--shell", action="store_true", help="print shell statements, not JSON"
+    )
+    parser.add_argument("directory", nargs="?", default=".")
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    command = argv[split + 1 :]
+    try:
+        changes = load(args.directory)
+        if command:
+            os.chdir(args.directory)
+            os.execvpe(command[0], command, apply(changes))
+    except (LoadError, OSError) as error:
+        print(f"nue-env-load: {error}", file=sys.stderr)
+        return 1
+    if args.shell:
+        sys.stdout.write(as_shell(changes))
+    else:
+        print(json.dumps(changes, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

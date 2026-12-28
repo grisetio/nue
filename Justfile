@@ -1,6 +1,7 @@
 set positional-arguments
 
-shell_files := "find . \\( -name '.?*' -o -name target \\) -prune -o -name '*.sh' -type f"
+shell_files := "find . \\( -name '.?*' -o -name target \\) -prune -o -type f \\( -name '*.sh' -o -path './image/mkosi/mkosi.extra/usr/local/bin/*' \\) -exec sh -c 'for f; do case \"$f\" in *.sh) printf \"%s\\0\" \"$f\" ;; *) head -n 1 \"$f\" | grep -Eq \"^#!.*(sh|bash)$\" && printf \"%s\\0\" \"$f\" ;; esac; done' _ {} +"
+python_extra := "find image -type f ! -name '*.py' -exec sh -c 'for f; do head -n 1 \"$f\" | grep -Eq \"^#!.*python\" && printf \"%s\\0\" \"$f\"; done' _ {} +"
 
 [private]
 default:
@@ -11,7 +12,8 @@ format:
     @cargo fmt --all
     @alejandra --quiet .
     @ruff format --quiet .
-    @{{ shell_files }} -exec shfmt -w -i 2 -ci {} +
+    @{{ python_extra }} | xargs -0 -r ruff format --quiet
+    @{{ shell_files }} | xargs -0 -r shfmt -w -i 2 -ci
     @just --fmt
 
 [doc("Fail if a file is not formatted")]
@@ -19,7 +21,8 @@ format-check:
     @cargo fmt --all -- --check
     @alejandra --check --quiet .
     @ruff format --check --quiet .
-    @{{ shell_files }} -exec shfmt -d -i 2 -ci {} +
+    @{{ python_extra }} | xargs -0 -r ruff format --check --quiet
+    @{{ shell_files }} | xargs -0 -r shfmt -d -i 2 -ci
     @just --fmt --check
 
 [doc("Fail on unused Nix bindings")]
@@ -30,8 +33,9 @@ deadnix:
 lint: format-check deadnix
     @cargo clippy --workspace --all-targets -- -D warnings
     @ruff check --quiet .
+    @{{ python_extra }} | xargs -0 -r ruff check --quiet
     @actionlint .github/workflows/*.yml
-    @{{ shell_files }} -exec shellcheck {} +
+    @{{ shell_files }} | xargs -0 -r shellcheck
     @python3 scripts/check-comments.py
     @python3 scripts/check-docs.py
 

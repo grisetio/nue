@@ -1,0 +1,28 @@
+# This machine
+
+You are on an Ubuntu 26.04 virtual machine for coding agents. No sandbox limits you here, and you may change anything.
+
+- `sudo` needs no password. Install packages with `sudo apt-get update && sudo apt-get install <package>`. `docker` and `nix` need no `sudo`.
+- Installed packages and caches stay between sessions. The machine can be replaced by a fresh image, so push the work that you want to keep.
+- The host supplies the kernel, so the kernel packages are on hold.
+
+## Workspaces
+
+- Keep each repo at `/work/<id>/<repo>`. `nue-workspace create <id> <repo>` creates the folder and prints its path.
+- All files are on one XFS volume. Copy large folders with `cp -r --reflink=auto`. The copy is instant and uses no extra space until a file changes.
+- Bind servers to the ports that `nue-workspace port-range <id>` prints. No other workspace gets these ports.
+- `nue-env-load <folder> -- <command>` runs a command in the project's environment. It uses `.envrc`, or the dev shell of `flake.nix` when there is no `.envrc`. `direnv` already trusts `/work`.
+
+## Background jobs
+
+- Start a job that must outlive your shell with `nue-workspace run <id> -- <command>`. It runs this:
+  `systemd-run --user -d -E PATH --expand-environment=no --slice="$(nue-workspace slice <id>)" -- <command>`
+- Keep `--expand-environment=no`. Without it, systemd replaces `${VAR}` before Bash sees it.
+- Read the output with `journalctl --user -u <unit>`. Stop the job with `systemctl --user stop <unit>` when you no longer need it.
+- Before a large build, check the memory limit: `nue-workspace memory-limit <id>`, or `systemctl --user show "$(nue-workspace slice <id>)" -p EffectiveMemoryMax`.
+
+## Browsers and screens
+
+- Use headless Chrome first: `google-chrome-stable --headless=new`. Its sandbox works here, so do not pass `--no-sandbox`. Chromium for Playwright is in `~/.cache/ms-playwright`.
+- For an app that needs a window, call the `screen_info` tool of the `desktop` MCP server first. It gives this session a private screen and its `DISPLAY`.
+- Then use the other `desktop` tools: `screenshot`, `click`, `type_text`, `key`, `drag`, `launch`, and `open_url`.

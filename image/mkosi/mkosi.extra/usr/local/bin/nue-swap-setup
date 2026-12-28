@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly SWAPFILE=/var/swap/nue.swap
+readonly MIN_GIB=32
+readonly DISK_DIVISOR=8
+readonly GIB=$((1024 * 1024 * 1024))
+
+fail() {
+  echo "nue-swap-setup: $*" >&2
+  exit 1
+}
+
+target_gib() {
+  local ram_gib=$1 disk_gib=$2 wanted cap
+  wanted=$((ram_gib > MIN_GIB ? ram_gib : MIN_GIB))
+  cap=$((disk_gib / DISK_DIVISOR))
+  echo $((wanted < cap ? wanted : cap))
+}
+
+is_active() {
+  local active
+  active=$(swapon --show=NAME --noheadings --raw)
+  grep -Fxq "$SWAPFILE" <<<"$active"
+}
+
+create_swapfile() {
+  local bytes=$1 staged=$SWAPFILE.new
+  rm -f "$staged" "$SWAPFILE"
+  install -m 0600 /dev/null "$staged"
+  fallocate -l "$bytes" "$staged"
+  mkswap --quiet "$staged"
+  mv "$staged" "$SWAPFILE"
+}
+
+main() {
+  local ram_kib disk_bytes ram_gib size_gib bytes
+  if is_active; then
+    return 0
+  fi
+  ram_kib=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+  disk_bytes=$(findmnt -nrbo SIZE /)
+  ram_gib=$(((ram_kib + 1024 * 1024 - 1) / (1024 * 1024)))
+  size_gib=$(target_gib "$ram_gib" $((disk_bytes / GIB)))
+  ((size_gib > 0)) || fail "the root volume is too small for swap ($disk_bytes bytes)"
+  bytes=$((size_gib * GIB))
+  if [[ ! -f $SWAPFILE || $(stat -c %s "$SWAPFILE") != "$bytes" ]]; then
+    create_swapfile "$bytes"
+  fi
+  swapon "$SWAPFILE"
+}
+
+case ${1:-} in
+  "")
+    main
+    ;;
+  --print-gib)
+    [[ $# -eq 3 && $2 =~ ^[1-9][0-9]*$ && $3 =~ ^[1-9][0-9]*$ ]] || fail "usage: nue-swap-setup --print-gib <ram-gib> <disk-gib>"
+    target_gib "$2" "$3"
+    ;;
+  *)
+    fail "unknown argument: $1"
+    ;;
+esac

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "desktop": {
+      "type": "stdio",
+      "command": "/usr/bin/python3",
+      "args": ["/usr/local/lib/nue/desktop_mcp.py"]
+    }
+  }
+}
